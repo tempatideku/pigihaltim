@@ -1,0 +1,9 @@
+{
+  "name": "pigi-haltim",
+  "version": "1.0.2",
+  "private": true,
+  "description": "PIGI HALTIM - Aplikasi Transportasi Digital Kabupaten Halmahera Timur",
+  "scripts": {
+    "build": "node build-vercel.js"
+  }
+}

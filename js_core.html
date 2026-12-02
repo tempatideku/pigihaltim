@@ -1,0 +1,568 @@
+<script>
+/**
+ * ============================================================================
+ * PIGI HALTIM - js_core.html
+ * State Global, Cache Memori Klien, RPC Wrapper google.script.run, Helper SVG,
+ * Format Rupiah, Peta Leaflet, Autentikasi/OTP/Registrasi, dan Notifikasi.
+ * (Tanpa nested template literals agar 100% aman di Google Apps Script)
+ * ============================================================================
+ */
+
+var AppState = {
+  sessionToken: localStorage.getItem('pigi_haltim_token') || '',
+  user: null,
+  driverProfile: null,
+  bootstrap: null,
+  cache: {},
+  pollTimer: null,
+  activeMap: null,
+  authTab: 'LOGIN',      // LOGIN | OTP | REG_PASS | REG_DRV
+  authRole: 'PENUMPANG', // PENUMPANG | DRIVER | ADMIN
+  pendingPhone: '',
+  pendingOtpPreview: '',
+  regUploads: {}
+};
+
+function getGasApiUrl() {
+  return window.PIGI_GAS_API_URL || localStorage.getItem('pigi_gas_api_url') || '';
+}
+
+function apiCall(action, payload) {
+  var body = Object.assign({}, payload || {}, { sessionToken: AppState.sessionToken });
+  if (typeof google !== 'undefined' && google.script && google.script.run) {
+    return new Promise(function(resolve, reject) {
+      google.script.run
+        .withSuccessHandler(function(res) {
+          if (res && res.ok) {
+            resolve(res.data);
+          } else {
+            reject(new Error((res && res.error) ? res.error : 'Terjadi kesalahan server.'));
+          }
+        })
+        .withFailureHandler(function(err) {
+          reject(new Error(err && err.message ? err.message : String(err)));
+        })
+        .apiDispatch(action, body);
+    });
+  }
+
+  var gasUrl = getGasApiUrl();
+  if (!gasUrl) {
+    return Promise.reject(new Error('URL Backend Google Apps Script (/exec) belum dikonfigurasi.'));
+  }
+  return fetch(gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action: action, payload: body }),
+    redirect: 'follow'
+  }).then(function(resp) {
+    if (!resp.ok) throw new Error('HTTP ' + resp.status + ' dari server Apps Script.');
+    return resp.json();
+  }).then(function(res) {
+    if (res && res.ok) return res.data;
+    throw new Error((res && res.error) ? res.error : 'Terjadi kesalahan server Apps Script.');
+  });
+}
+
+function escHtml(str) {
+  return String(str === null || str === undefined ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatRp(num) {
+  var n = Math.round(Number(num || 0));
+  var sign = n < 0 ? '-' : '';
+  return sign + 'Rp ' + Math.abs(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+function formatTimeShort(iso) {
+  if (!iso) return '-';
+  try {
+    var d = new Date(iso);
+    return d.toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+  } catch (e) {
+    return String(iso).substring(0, 16);
+  }
+}
+
+function showToast(msg, type) {
+  var c = document.getElementById('toast-container');
+  if (!c) return;
+  var el = document.createElement('div');
+  el.className = 'toast-item ' + (type || '');
+  el.innerHTML = '<span>' + escHtml(msg) + '</span><button type="button" style="background:none;border:none;color:#fff;font-weight:800;cursor:pointer;" onclick="this.parentElement.remove()">x</button>';
+  c.appendChild(el);
+  setTimeout(function() { if (el.parentElement) el.remove(); }, 4500);
+}
+
+function openModal(html) {
+  var ov = document.getElementById('modal-overlay');
+  var card = document.getElementById('modal-card');
+  card.innerHTML = html;
+  ov.classList.remove('hidden');
+}
+
+function closeModal() {
+  var ov = document.getElementById('modal-overlay');
+  ov.classList.add('hidden');
+  document.getElementById('modal-card').innerHTML = '';
+}
+
+function svgIcon(name, size) {
+  var s = size || 18;
+  var icons = {
+    menu: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>',
+    bell: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    refresh: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+    pin: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>',
+    motor: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="18.5" cy="17.5" r="3.5"/><path d="M15 6h3l2 5h-4l-3 5H7"/><path d="M9 11l3-5h3"/></svg>',
+    car: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 16H9m10 0h3v-3.15a1 1 0 0 0-.84-.99L16 11l-2.7-3.6a1 1 0 0 0-.8-.4H5.24a2 2 0 0 0-1.8 1.1l-.8 1.63A6 6 0 0 0 2 12.42V16h2"/><circle cx="6.5" cy="16.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/></svg>',
+    bajaj: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 16V9a4 4 0 0 1 4-4h5l3 5v6H5z"/><path d="M14 5v5h4"/><circle cx="7.5" cy="17.5" r="2.5"/><circle cx="17" cy="17.5" r="2.5"/><path d="M10 17.5h4.5"/></svg>',
+    van: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="6" width="18" height="10" rx="2"/><path d="M20 9l2 2v5h-2"/><circle cx="6.5" cy="17.5" r="2"/><circle cx="16.5" cy="17.5" r="2"/></svg>',
+    chat: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    phone: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>',
+    shield: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+    back: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>',
+    star: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+    gps: '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="8"/></svg>'
+  };
+  return icons[name] || icons.pin;
+}
+
+function readFileAsCompressedBase64(file) {
+  return new Promise(function(resolve, reject) {
+    var reader = new FileReader();
+    reader.onload = function(ev) {
+      var img = new Image();
+      img.onload = function() {
+        var maxW = 1000;
+        var scale = img.width > maxW ? (maxW / img.width) : 1;
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        var ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
+      };
+      img.onerror = function() { resolve(ev.target.result); };
+      img.src = ev.target.result;
+    };
+    reader.onerror = function() { reject(new Error('Gagal membaca file.')); };
+    reader.readAsDataURL(file);
+  });
+}
+
+function handleUploadInput(inputEl, tag, targetHiddenId, previewImgId, isPublicReg) {
+  if (!inputEl.files || !inputEl.files[0]) return;
+  var file = inputEl.files[0];
+  showToast('Mengunggah berkas ke Google Drive...', '');
+  readFileAsCompressedBase64(file).then(function(b64) {
+    var action = isPublicReg ? 'uploadPublicMedia' : 'uploadMedia';
+    return apiCall(action, { base64Data: b64, fileName: file.name, folderTag: tag });
+  }).then(function(res) {
+    var hidden = document.getElementById(targetHiddenId);
+    if (hidden) hidden.value = res.url;
+    AppState.regUploads[targetHiddenId] = res.url;
+    if (previewImgId) {
+      var img = document.getElementById(previewImgId);
+      if (img) { img.src = res.url; img.classList.remove('hidden'); }
+    }
+    showToast('Berkas berhasil diunggah!', 'success');
+  }).catch(function(err) {
+    showToast(err.message, 'error');
+  });
+}
+
+// --- BOOTSTRAP APLIKASI ---
+window.addEventListener('DOMContentLoaded', function() {
+  var root = document.getElementById('app-root');
+  var shareToken = root ? root.getAttribute('data-share-token') : '';
+  if (!shareToken && window.location && window.location.search) {
+    try {
+      shareToken = new URLSearchParams(window.location.search).get('track') || '';
+    } catch (e) {}
+  }
+
+  if (shareToken) {
+    apiCall('getPublicBootstrap', { shareToken: shareToken }).then(function(pub) {
+      AppState.bootstrap = pub;
+      finishSplash();
+      if (pub.sharedTrip) {
+        renderSharedTripView(pub.sharedTrip);
+      } else {
+        renderAuthScreen();
+      }
+    }).catch(function() {
+      finishSplash();
+      renderAuthScreen();
+    });
+    return;
+  }
+
+  if (AppState.sessionToken) {
+    apiCall('getSessionProfile', {}).then(function(res) {
+      AppState.user = res.user;
+      AppState.driverProfile = res.driverProfile;
+      AppState.bootstrap = res.bootstrap;
+      finishSplash();
+      routeByRole();
+    }).catch(function() {
+      AppState.sessionToken = '';
+      localStorage.removeItem('pigi_haltim_token');
+      loadPublicAndAuth();
+    });
+  } else {
+    loadPublicAndAuth();
+  }
+});
+
+function loadPublicAndAuth() {
+  apiCall('getPublicBootstrap', {}).then(function(pub) {
+    AppState.bootstrap = pub;
+    finishSplash();
+    renderAuthScreen();
+  }).catch(function(err) {
+    finishSplash();
+    showToast('Gagal terhubung ke server: ' + err.message, 'error');
+    renderAuthScreen();
+  });
+}
+
+function finishSplash() {
+  var sp = document.getElementById('splash-screen');
+  var mv = document.getElementById('main-viewport');
+  if (sp) sp.classList.add('hidden');
+  if (mv) mv.classList.remove('hidden');
+}
+
+function clearPolling() {
+  if (AppState.pollTimer) {
+    clearInterval(AppState.pollTimer);
+    AppState.pollTimer = null;
+  }
+}
+
+function routeByRole() {
+  clearPolling();
+  AppState.cache = {};
+  if (!AppState.user) {
+    renderAuthScreen();
+    return;
+  }
+  if (AppState.user.role === 'PENUMPANG') {
+    initPassengerMode();
+  } else if (AppState.user.role === 'DRIVER') {
+    initDriverMode();
+  } else if (AppState.user.role === 'ADMIN') {
+    initAdminMode();
+  }
+}
+
+function logoutAccount() {
+  clearPolling();
+  apiCall('logout', {}).catch(function() {});
+  AppState.sessionToken = '';
+  AppState.user = null;
+  AppState.driverProfile = null;
+  AppState.cache = {};
+  localStorage.removeItem('pigi_haltim_token');
+  renderAuthScreen();
+}
+
+// --- VIEW PELACAKAN SHARED TRIP ---
+function renderSharedTripView(trip) {
+  var mv = document.getElementById('main-viewport');
+  mv.innerHTML =
+    '<div class="mobile-stage"><div class="mobile-shell">' +
+    '<div class="subpage-header"><strong>Pelacakan Perjalanan PIGI HALTIM</strong>' +
+    '<button class="btn btn-sm btn-secondary" onclick="renderAuthScreen()">Masuk</button></div>' +
+    '<div style="padding:14px;">' +
+    '<div class="card"><div style="font-weight:800;font-size:15px;">Order ' + escHtml(trip.orderId) + '</div>' +
+    '<div class="badge badge-green" style="margin-top:6px;">Status: ' + escHtml(trip.statusOrder) + '</div>' +
+    '<p style="margin:10px 0 4px;font-size:12.5px;"><strong>Jemput:</strong> ' + escHtml(trip.pickupAlamat) + '</p>' +
+    '<p style="margin:0;font-size:12.5px;"><strong>Tujuan:</strong> ' + escHtml(trip.tujuanAlamat) + '</p></div>' +
+    (trip.driver ? (
+      '<div class="card"><strong>Driver Bertugas</strong><br>' +
+      escHtml(trip.driver.namaLengkap) + ' &bull; ' + escHtml(trip.driver.merekTipe) + ' (' + escHtml(trip.driver.warnaKendaraan) + ')<br>' +
+      '<span class="badge badge-slate" style="margin-top:6px;">' + escHtml(trip.driver.nomorPolisi) + '</span>' +
+      (trip.driver.etaMenit ? ' &bull; ETA ' + trip.driver.etaMenit + ' menit' : '') + '</div>'
+    ) : '') +
+    '<div id="shared-map" style="height:360px;border-radius:16px;border:1px solid var(--slate-200);"></div>' +
+    '</div></div></div>';
+
+  setTimeout(function() {
+    var map = L.map('shared-map').setView([trip.pickupLat, trip.pickupLng], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    L.marker([trip.pickupLat, trip.pickupLng]).addTo(map).bindPopup('Penjemputan');
+    L.marker([trip.tujuanLat, trip.tujuanLng]).addTo(map).bindPopup('Tujuan');
+    if (trip.driver && trip.driver.lat) {
+      L.marker([trip.driver.lat, trip.driver.lng]).addTo(map).bindPopup('Posisi Driver');
+    }
+  }, 150);
+}
+
+// --- AUTENTIKASI & REGISTRASI (RIDEO-STYLE) ---
+function getHaltimLogoSrc() {
+  var img = document.getElementById('haltim-logo-asset');
+  return img ? img.src : '';
+}
+
+function toWaIntlClient(hp) {
+  var digits = String(hp || '').replace(/[^0-9]/g, '');
+  if (!digits) return '6281270202911';
+  if (digits.indexOf('0') === 0) return '62' + digits.substring(1);
+  if (digits.indexOf('8') === 0) return '62' + digits;
+  return digits;
+}
+
+function renderAuthScreen() {
+  clearPolling();
+  var mv = document.getElementById('main-viewport');
+  var services = (AppState.bootstrap && AppState.bootstrap.services) ? AppState.bootstrap.services : [];
+  var srvOpts = '';
+  for (var i = 0; i < services.length; i++) {
+    srvOpts += '<option value="' + escHtml(services[i].serviceId) + '">' + escHtml(services[i].namaLayanan) + ' (Maks ' + services[i].kapasitasMaxDewasa + ' dewasa)</option>';
+  }
+
+  var formHtml = '';
+  if (AppState.authTab === 'LOGIN') {
+    formHtml =
+      '<div class="form-group"><label class="form-label">Nomor HP</label>' +
+      '<input id="auth-hp" class="form-input" type="tel" placeholder="Contoh: 0812xxxxxxxx" value="' + escHtml(AppState.pendingPhone) + '"></div>' +
+      '<div class="form-group"><label class="form-label">PIN Keamanan</label>' +
+      '<input id="auth-pin" class="form-input" type="password" placeholder="Masukkan PIN Anda"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="submitPinLogin()">Masuk Sekarang</button>' +
+      '<div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px;">' +
+      '<button class="btn btn-outline btn-sm" style="flex:1;" onclick="requestOtpForLogin()">Login Pakai OTP HP</button>' +
+      (AppState.authRole !== 'ADMIN' ? '<button class="btn btn-secondary btn-sm" style="flex:1;" onclick="switchAuthTab(AppState.authRole === \'DRIVER\' ? \'REG_DRV\' : \'REG_PASS\')">Daftar Baru</button>' : '') +
+      '</div>';
+  } else if (AppState.authTab === 'OTP') {
+    formHtml =
+      '<p style="font-size:12.5px;color:var(--slate-700);margin-top:0;">Masukkan 6 digit kode OTP untuk nomor <strong>' + escHtml(AppState.pendingPhone) + '</strong> (' + escHtml(AppState.authRole) + ').</p>' +
+      (AppState.pendingOtpPreview ? '<div class="card" style="background:var(--green-50);border-color:var(--green-600);padding:10px;font-size:12px;"><strong>Kode OTP Sistem:</strong> <span style="font-size:16px;font-weight:800;letter-spacing:2px;">' + escHtml(AppState.pendingOtpPreview) + '</span></div>' : '') +
+      '<div class="form-group"><label class="form-label">Kode OTP (6 Digit)</label>' +
+      '<input id="auth-otp-code" class="form-input" type="text" maxlength="6" placeholder="000000" style="text-align:center;font-size:20px;font-weight:800;letter-spacing:6px;"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="submitOtpVerify()">Verifikasi & Masuk</button>' +
+      '<div style="display:flex;justify-content:space-between;margin-top:10px;">' +
+      '<button class="btn btn-secondary btn-sm" onclick="requestOtpForLogin()">Kirim Ulang OTP</button>' +
+      '<button class="btn btn-secondary btn-sm" onclick="switchAuthTab(\'LOGIN\')">Kembali</button></div>';
+  } else if (AppState.authTab === 'REG_PASS') {
+    formHtml =
+      '<h3 style="margin:0 0 12px;font-size:16px;">Daftar Akun Penumpang</h3>' +
+      '<div class="form-group"><label class="form-label">Nama Lengkap</label><input id="reg-p-nama" class="form-input" placeholder="Nama lengkap sesuai identitas"></div>' +
+      '<div class="form-group"><label class="form-label">Nomor HP Aktif</label><input id="reg-p-hp" class="form-input" type="tel" placeholder="0812xxxxxxxx"></div>' +
+      '<div class="form-group"><label class="form-label">Email (Opsional untuk OTP Email)</label><input id="reg-p-email" class="form-input" type="email" placeholder="nama@email.com"></div>' +
+      '<div class="form-group"><label class="form-label">Buat PIN Keamanan (6 Digit)</label><input id="reg-p-pin" class="form-input" type="password" maxlength="8" placeholder="Minimal 4 digit"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="submitRegisterPassenger()">Daftar & Kirim OTP</button>' +
+      '<button class="btn btn-secondary btn-block btn-sm" style="margin-top:8px;" onclick="switchAuthTab(\'LOGIN\')">Sudah Punya Akun? Login</button>';
+  } else if (AppState.authTab === 'REG_DRV') {
+    formHtml =
+      '<h3 style="margin:0 0 10px;font-size:16px;">Pendaftaran Online Driver</h3>' +
+      '<div class="form-group"><label class="form-label">Nama Lengkap Sesuai KTP</label><input id="rd-nama" class="form-input"></div>' +
+      '<div class="form-grid-2">' +
+      '<div class="form-group"><label class="form-label">Nomor HP</label><input id="rd-hp" class="form-input" type="tel"></div>' +
+      '<div class="form-group"><label class="form-label">PIN Login</label><input id="rd-pin" class="form-input" type="password" placeholder="Min 4 digit"></div></div>' +
+      '<div class="form-group"><label class="form-label">Email</label><input id="rd-email" class="form-input" type="email"></div>' +
+      '<div class="form-group"><label class="form-label">Alamat Lengkap</label><input id="rd-alamat" class="form-input" placeholder="Kecamatan, Desa, Kab. Halmahera Timur"></div>' +
+      '<div class="form-grid-2">' +
+      '<div class="form-group"><label class="form-label">NIK KTP</label><input id="rd-nik" class="form-input"></div>' +
+      '<div class="form-group"><label class="form-label">Nomor SIM</label><input id="rd-sim" class="form-input"></div></div>' +
+      '<div class="form-group"><label class="form-label">Nomor STNK</label><input id="rd-stnk" class="form-input"></div>' +
+      '<hr style="border:none;border-top:1px solid var(--slate-200);margin:10px 0;">' +
+      '<div class="form-group"><label class="form-label">Kategori Layanan Kendaraan</label><select id="rd-service" class="form-select">' + srvOpts + '</select></div>' +
+      '<div class="form-grid-2">' +
+      '<div class="form-group"><label class="form-label">Merek & Tipe</label><input id="rd-merek" class="form-input" placeholder="Honda Beat / Avanza"></div>' +
+      '<div class="form-group"><label class="form-label">Tahun</label><input id="rd-tahun" class="form-input" placeholder="2022"></div></div>' +
+      '<div class="form-grid-2">' +
+      '<div class="form-group"><label class="form-label">Warna</label><input id="rd-warna" class="form-input" placeholder="Putih"></div>' +
+      '<div class="form-group"><label class="form-label">Nomor Polisi</label><input id="rd-nopol" class="form-input" placeholder="DG 1234 HT"></div></div>' +
+      '<div class="form-group"><label class="form-label">Kapasitas Penumpang Dewasa</label><input id="rd-cap" class="form-input" type="number" min="1" max="12" value="1"></div>' +
+      '<div class="form-group"><label class="form-label">Unggah Foto Profil</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_PROF\',\'rd-url-prof\',null,true)"><input type="hidden" id="rd-url-prof"></div>' +
+      '<div class="form-group"><label class="form-label">Unggah Foto KTP</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_KTP\',\'rd-url-ktp\',null,true)"><input type="hidden" id="rd-url-ktp"></div>' +
+      '<div class="form-group"><label class="form-label">Unggah Foto SIM</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_SIM\',\'rd-url-sim\',null,true)"><input type="hidden" id="rd-url-sim"></div>' +
+      '<div class="form-group"><label class="form-label">Unggah Foto STNK</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_STNK\',\'rd-url-stnk\',null,true)"><input type="hidden" id="rd-url-stnk"></div>' +
+      '<div class="form-group"><label class="form-label">Unggah Foto Kendaraan</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_VEH\',\'rd-url-veh\',null,true)"><input type="hidden" id="rd-url-veh"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="submitRegisterDriver()">Kirim Formulir Pendaftaran</button>' +
+      '<button class="btn btn-secondary btn-block btn-sm" style="margin-top:8px;" onclick="switchAuthTab(\'LOGIN\')">Sudah Terdaftar? Login Driver</button>';
+  }
+
+  var pub = AppState.bootstrap || {};
+  var appVer = pub.appVersion || '1.0.1';
+  var copyrightTxt = pub.copyrightText || 'Copyright © 2026';
+  var csWaDisplay = pub.csWhatsapp || '081270202911';
+  var csWaIntl = pub.csWhatsappIntl || toWaIntlClient(csWaDisplay);
+
+  mv.innerHTML =
+    '<div class="mobile-stage"><div class="mobile-shell">' +
+    '<div class="auth-hero"><div class="auth-hero-brand">' +
+    '<img class="haltim-crest-auth" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo Kab. Halmahera Timur">' +
+    '<h1>PIGI HALTIM</h1>' +
+    '<p>Transportasi Digital Kabupaten Halmahera Timur</p>' +
+    '</div></div>' +
+    '<div class="auth-floating-card">' +
+    '<div class="role-pills">' +
+    '<button class="role-pill ' + (AppState.authRole === 'PENUMPANG' ? 'active' : '') + '" onclick="switchAuthRole(\'PENUMPANG\')">Penumpang</button>' +
+    '<button class="role-pill ' + (AppState.authRole === 'DRIVER' ? 'active' : '') + '" onclick="switchAuthRole(\'DRIVER\')">Driver</button>' +
+    '<button class="role-pill ' + (AppState.authRole === 'ADMIN' ? 'active' : '') + '" onclick="switchAuthRole(\'ADMIN\')">Admin</button>' +
+    '</div>' +
+    formHtml +
+    '</div>' +
+    '<div class="auth-footer-meta">' +
+    '<div>Melayani Wilayah Kab. Halmahera Timur</div>' +
+    '<a class="auth-help-btn" target="_blank" href="https://wa.me/' + escHtml(csWaIntl) + '?text=' + encodeURIComponent('Halo Admin PIGI HALTIM, saya butuh bantuan terkait aplikasi.') + '">' +
+    svgIcon('phone', 14) + ' Bantuan & Kontak WhatsApp (' + escHtml(csWaDisplay) + ')' +
+    '</a>' +
+    '<div style="margin-top:10px;font-size:11px;color:var(--slate-500);font-weight:600;">' +
+    'Aplikasi PIGI Haltim Versi ' + escHtml(appVer) + ' &bull; ' + escHtml(copyrightTxt) +
+    '</div>' +
+    '</div></div></div>';
+}
+
+function switchAuthRole(role) {
+  AppState.authRole = role;
+  if (AppState.authTab === 'REG_PASS' || AppState.authTab === 'REG_DRV') {
+    AppState.authTab = 'LOGIN';
+  }
+  renderAuthScreen();
+}
+
+function switchAuthTab(tab) {
+  AppState.authTab = tab;
+  renderAuthScreen();
+}
+
+function submitPinLogin() {
+  var hp = document.getElementById('auth-hp').value.trim();
+  var pin = document.getElementById('auth-pin').value;
+  if (!hp || !pin) { showToast('Nomor HP dan PIN wajib diisi.', 'warn'); return; }
+  showToast('Memverifikasi login...', '');
+  apiCall('loginWithPin', { nomorHP: hp, pin: pin, role: AppState.authRole }).then(function(res) {
+    AppState.sessionToken = res.sessionToken;
+    AppState.user = res.user;
+    AppState.driverProfile = res.driverProfile;
+    AppState.bootstrap = res.bootstrap;
+    localStorage.setItem('pigi_haltim_token', res.sessionToken);
+    showToast('Selamat datang, ' + res.user.namaLengkap, 'success');
+    routeByRole();
+  }).catch(function(err) {
+    showToast(err.message, 'error');
+  });
+}
+
+function requestOtpForLogin() {
+  var hpInput = document.getElementById('auth-hp');
+  var hp = hpInput ? hpInput.value.trim() : AppState.pendingPhone;
+  if (!hp) { showToast('Masukkan Nomor HP terlebih dahulu.', 'warn'); return; }
+  AppState.pendingPhone = hp;
+  apiCall('requestOtp', { nomorHP: hp, role: AppState.authRole }).then(function(res) {
+    AppState.pendingOtpPreview = res.otpPreview || '';
+    AppState.authTab = 'OTP';
+    showToast(res.message, 'success');
+    renderAuthScreen();
+  }).catch(function(err) {
+    showToast(err.message, 'error');
+  });
+}
+
+function submitOtpVerify() {
+  var otp = document.getElementById('auth-otp-code').value.trim();
+  if (!otp) { showToast('Masukkan kode OTP.', 'warn'); return; }
+  apiCall('verifyOtpLogin', { nomorHP: AppState.pendingPhone, role: AppState.authRole, otp: otp }).then(function(res) {
+    AppState.sessionToken = res.sessionToken;
+    AppState.user = res.user;
+    AppState.driverProfile = res.driverProfile;
+    AppState.bootstrap = res.bootstrap;
+    localStorage.setItem('pigi_haltim_token', res.sessionToken);
+    showToast('Verifikasi OTP berhasil!', 'success');
+    routeByRole();
+  }).catch(function(err) {
+    showToast(err.message, 'error');
+  });
+}
+
+function submitRegisterPassenger() {
+  var payload = {
+    namaLengkap: document.getElementById('reg-p-nama').value.trim(),
+    nomorHP: document.getElementById('reg-p-hp').value.trim(),
+    email: document.getElementById('reg-p-email').value.trim(),
+    pin: document.getElementById('reg-p-pin').value
+  };
+  apiCall('registerPassenger', payload).then(function(res) {
+    AppState.authRole = 'PENUMPANG';
+    AppState.pendingPhone = res.nomorHP;
+    AppState.pendingOtpPreview = res.otpPreview || '';
+    AppState.authTab = 'OTP';
+    showToast(res.message, 'success');
+    renderAuthScreen();
+  }).catch(function(err) {
+    showToast(err.message, 'error');
+  });
+}
+
+function submitRegisterDriver() {
+  var payload = {
+    namaLengkap: document.getElementById('rd-nama').value.trim(),
+    nomorHP: document.getElementById('rd-hp').value.trim(),
+    pin: document.getElementById('rd-pin').value,
+    email: document.getElementById('rd-email').value.trim(),
+    alamatLengkap: document.getElementById('rd-alamat').value.trim(),
+    nikKtp: document.getElementById('rd-nik').value.trim(),
+    nomorSim: document.getElementById('rd-sim').value.trim(),
+    nomorStnk: document.getElementById('rd-stnk').value.trim(),
+    serviceId: document.getElementById('rd-service').value,
+    merekTipe: document.getElementById('rd-merek').value.trim(),
+    tahunKendaraan: document.getElementById('rd-tahun').value.trim(),
+    warnaKendaraan: document.getElementById('rd-warna').value.trim(),
+    nomorPolisi: document.getElementById('rd-nopol').value.trim(),
+    kapasitasDewasa: document.getElementById('rd-cap').value,
+    fotoProfilUrl: document.getElementById('rd-url-prof').value || AppState.regUploads['rd-url-prof'] || '',
+    fotoKtpUrl: document.getElementById('rd-url-ktp').value || AppState.regUploads['rd-url-ktp'] || '',
+    fotoSimUrl: document.getElementById('rd-url-sim').value || AppState.regUploads['rd-url-sim'] || '',
+    fotoStnkUrl: document.getElementById('rd-url-stnk').value || AppState.regUploads['rd-url-stnk'] || '',
+    fotoKendaraanUrl: document.getElementById('rd-url-veh').value || AppState.regUploads['rd-url-veh'] || ''
+  };
+  apiCall('registerDriverOnline', payload).then(function(res) {
+    AppState.authRole = 'DRIVER';
+    AppState.pendingPhone = res.nomorHP;
+    AppState.pendingOtpPreview = res.otpPreview || '';
+    AppState.authTab = 'OTP';
+    showToast(res.message, 'success');
+    renderAuthScreen();
+  }).catch(function(err) {
+    showToast(err.message, 'error');
+  });
+}
+
+// --- MODAL NOTIFIKASI & PENGADUAN BERSAMA ---
+function openNotificationsSubpage() {
+  apiCall('getNotifications', { limit: 40 }).then(function(items) {
+    var html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">' +
+      '<h3 style="margin:0;">Notifikasi Aplikasi</h3>' +
+      '<div style="display:flex;gap:6px;"><button class="btn btn-sm btn-outline" onclick="markAllNotifsRead()">Tandai Dibaca</button>' +
+      '<button class="btn btn-sm btn-secondary" onclick="closeModal()">Tutup</button></div></div>';
+    if (!items || items.length === 0) {
+      html += '<p style="color:var(--slate-500);">Belum ada notifikasi.</p>';
+    } else {
+      for (var i = 0; i < items.length; i++) {
+        var n = items[i];
+        html += '<div class="card" style="' + (n.dibaca ? '' : 'border-color:var(--green-600);background:var(--green-50);') + '">' +
+          '<div style="display:flex;justify-content:space-between;gap:8px;"><strong>' + escHtml(n.judul) + '</strong>' +
+          '<span style="font-size:11px;color:var(--slate-500);">' + escHtml(formatTimeShort(n.createdAt)) + '</span></div>' +
+          '<p style="margin:5px 0 0;font-size:12.5px;color:var(--slate-700);">' + escHtml(n.pesan) + '</p></div>';
+      }
+    }
+    openModal(html);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function markAllNotifsRead() {
+  apiCall('markNotificationRead', { notifId: 'ALL' }).then(function() {
+    showToast('Semua notifikasi ditandai sudah dibaca.', 'success');
+    openNotificationsSubpage();
+  });
+}
+</script>

@@ -1,0 +1,1058 @@
+<script>
+/**
+ * ============================================================================
+ * PIGI HALTIM - js_admin.html
+ * Dashboard Admin Pusat Layanan (Responsif Desktop + Mobile Drawer, RBAC 7 Role,
+ * Grid 2-3 Kolom, 4 Grafik SVG, Peta Monitoring & Editor Polygon, Manajemen
+ * Penumpang, Driver & Cek Fisik, Pesanan, Wilayah, Layanan, Tarif, Keuangan +
+ * Ekspor Excel/PDF, CS Pengaduan, dan Manajemen Sistem/Backup/Audit Log).
+ * ============================================================================
+ */
+
+var AdmState = {
+  tab: 'OVERVIEW',
+  monMap: null,
+  zoneEditorMap: null,
+  zonePolygonPts: [],
+  zonePolyLayer: null
+};
+
+var ADMIN_MENU_ITEMS = [
+  { id: 'OVERVIEW', label: 'Dashboard & Monitoring', roles: ['SUPER_ADMIN', 'ADMIN_OPERASIONAL', 'ADMIN_DRIVER', 'ADMIN_CS', 'ADMIN_KEUANGAN', 'ADMIN_MONITORING', 'SUPERVISOR'] },
+  { id: 'ORDERS', label: 'Manajemen Pesanan', roles: ['SUPER_ADMIN', 'ADMIN_OPERASIONAL', 'ADMIN_MONITORING', 'ADMIN_CS', 'SUPERVISOR'] },
+  { id: 'DRIVERS', label: 'Manajemen Driver & Uji Fisik', roles: ['SUPER_ADMIN', 'ADMIN_DRIVER', 'ADMIN_OPERASIONAL', 'ADMIN_MONITORING', 'SUPERVISOR'] },
+  { id: 'PASSENGERS', label: 'Manajemen Penumpang', roles: ['SUPER_ADMIN', 'ADMIN_CS', 'ADMIN_OPERASIONAL', 'SUPERVISOR'] },
+  { id: 'ZONES', label: 'Wilayah & Polygon Haltim', roles: ['SUPER_ADMIN', 'ADMIN_OPERASIONAL', 'ADMIN_MONITORING', 'SUPERVISOR'] },
+  { id: 'SERVICES', label: 'Layanan & Kendaraan', roles: ['SUPER_ADMIN', 'ADMIN_OPERASIONAL', 'SUPERVISOR'] },
+  { id: 'TARIFFS', label: 'Tarif & Komisi', roles: ['SUPER_ADMIN', 'ADMIN_OPERASIONAL', 'ADMIN_KEUANGAN', 'SUPERVISOR'] },
+  { id: 'FINANCE', label: 'Keuangan & Ekspor', roles: ['SUPER_ADMIN', 'ADMIN_KEUANGAN', 'SUPERVISOR'] },
+  { id: 'COMPLAINTS', label: 'Customer Service & Aduan', roles: ['SUPER_ADMIN', 'ADMIN_CS', 'SUPERVISOR'] },
+  { id: 'SYSTEM', label: 'Sistem, RBAC & Audit', roles: ['SUPER_ADMIN', 'SUPERVISOR'] }
+];
+
+function initAdminMode() {
+  AdmState.tab = 'OVERVIEW';
+  renderAdminShell();
+  loadAdminTab('OVERVIEW', false);
+}
+
+function renderAdminShell() {
+  var u = AppState.user;
+  var subRole = u.adminSubRole || 'SUPER_ADMIN';
+  var navHtml = '';
+  for (var i = 0; i < ADMIN_MENU_ITEMS.length; i++) {
+    var m = ADMIN_MENU_ITEMS[i];
+    if (m.roles.indexOf(subRole) === -1) continue;
+    navHtml += '<button class="admin-nav-btn ' + (AdmState.tab === m.id ? 'active' : '') + '" onclick="switchAdminTab(\'' + m.id + '\')">' + escHtml(m.label) + '</button>';
+  }
+
+  document.getElementById('main-viewport').innerHTML =
+    '<div class="admin-layout">' +
+    '<aside id="admin-sidebar" class="admin-sidebar no-print">' +
+    '<div style="padding:8px 10px 16px;border-bottom:1px solid rgba(255,255,255,0.12);margin-bottom:12px;display:flex;align-items:center;gap:10px;">' +
+    '<img class="header-crest-md" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo Kab. Halmahera Timur">' +
+    '<div><div style="font-weight:800;font-size:17px;color:#fff;">PIGI HALTIM</div>' +
+    '<div style="font-size:11px;color:#86EFAC;margin-top:2px;">Pusat Layanan (' + escHtml(subRole) + ')</div></div></div>' +
+    '<div style="flex:1;overflow-y:auto;">' + navHtml + '</div>' +
+    '<button class="admin-nav-btn" style="color:#FCA5A5;margin-top:10px;" onclick="logoutAccount()">Keluar Akun</button>' +
+    '</aside>' +
+    '<div class="admin-main">' +
+    '<header class="admin-topbar no-print">' +
+    '<div style="display:flex;align-items:center;gap:10px;">' +
+    '<button class="btn btn-sm btn-secondary" onclick="document.getElementById(\'admin-sidebar\').classList.toggle(\'open\')">' + svgIcon('menu', 16) + '</button>' +
+    '<img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo">' +
+    '<strong id="admin-topbar-title" style="font-size:15px;">Dashboard & Monitoring</strong></div>' +
+    '<div style="display:flex;align-items:center;gap:8px;">' +
+    '<button class="btn btn-sm btn-outline" onclick="loadAdminTab(AdmState.tab, true)">' + svgIcon('refresh', 14) + ' Refresh Data</button>' +
+    '<button class="btn btn-sm btn-secondary" onclick="openNotificationsSubpage()">' + svgIcon('bell', 15) + '</button>' +
+    '<span class="badge badge-green">' + escHtml(u.namaLengkap) + '</span>' +
+    '</div></header>' +
+    '<main id="admin-content" class="admin-content"></main>' +
+    '</div></div>';
+}
+
+function switchAdminTab(tabId) {
+  AdmState.tab = tabId;
+  var sb = document.getElementById('admin-sidebar');
+  if (sb) sb.classList.remove('open');
+  renderAdminShell();
+  loadAdminTab(tabId, false);
+}
+
+function loadAdminTab(tabId, forceRefresh) {
+  var item = ADMIN_MENU_ITEMS.find(function(x) { return x.id === tabId; });
+  var titleEl = document.getElementById('admin-topbar-title');
+  if (titleEl && item) titleEl.textContent = item.label;
+
+  var cacheKey = 'adm_' + tabId;
+  if (!forceRefresh && AppState.cache[cacheKey]) {
+    renderAdminTabData(tabId, AppState.cache[cacheKey]);
+    return;
+  }
+
+  var box = document.getElementById('admin-content');
+  if (box) box.innerHTML = '<div class="card">Memuat data ' + escHtml(tabId) + '...</div>';
+
+  var callPromise;
+  if (tabId === 'OVERVIEW') callPromise = apiCall('adminGetOverview', {});
+  else if (tabId === 'PASSENGERS') callPromise = apiCall('adminListPassengers', { limit: 40 });
+  else if (tabId === 'DRIVERS') callPromise = apiCall('adminListDrivers', { limit: 40 });
+  else if (tabId === 'ORDERS') callPromise = apiCall('adminListOrders', { limit: 40 });
+  else if (tabId === 'ZONES') callPromise = apiCall('adminListZones', {});
+  else if (tabId === 'SERVICES') callPromise = apiCall('adminListServices', {});
+  else if (tabId === 'TARIFFS') callPromise = Promise.all([apiCall('adminListTariffs', {}), apiCall('adminListServices', {}), apiCall('adminListZones', {})]);
+  else if (tabId === 'FINANCE') callPromise = apiCall('adminListTransactions', { limit: 40 });
+  else if (tabId === 'COMPLAINTS') callPromise = apiCall('adminListComplaints', {});
+  else if (tabId === 'SYSTEM') callPromise = Promise.all([apiCall('adminListAdmins', {}), apiCall('adminListPromos', {}), apiCall('adminGetSettingsAndLogs', {})]);
+
+  callPromise.then(function(data) {
+    AppState.cache[cacheKey] = data;
+    renderAdminTabData(tabId, data);
+  }).catch(function(e) {
+    if (box) box.innerHTML = '<div class="card" style="color:var(--red-600);">Gagal memuat: ' + escHtml(e.message) + '</div>';
+  });
+}
+
+function renderAdminTabData(tabId, data) {
+  if (tabId === 'OVERVIEW') renderAdmOverview(data);
+  else if (tabId === 'PASSENGERS') renderAdmPassengers(data);
+  else if (tabId === 'DRIVERS') renderAdmDrivers(data);
+  else if (tabId === 'ORDERS') renderAdmOrders(data);
+  else if (tabId === 'ZONES') renderAdmZones(data);
+  else if (tabId === 'SERVICES') renderAdmServices(data);
+  else if (tabId === 'TARIFFS') renderAdmTariffs(data[0], data[1], data[2]);
+  else if (tabId === 'FINANCE') renderAdmFinance(data);
+  else if (tabId === 'COMPLAINTS') renderAdmComplaints(data);
+  else if (tabId === 'SYSTEM') renderAdmSystem(data[0], data[1], data[2]);
+}
+
+function renderSvgBarChart(title, series, color) {
+  var maxVal = 1;
+  for (var i = 0; i < series.length; i++) if (series[i].value > maxVal) maxVal = series[i].value;
+  var bars = '';
+  if (series.length === 0) {
+    bars = '<div style="font-size:12px;color:var(--slate-500);padding:20px 0;">Belum ada data grafik pada periode ini.</div>';
+  } else {
+    bars = '<div style="display:flex;align-items:flex-end;gap:8px;height:130px;padding-top:16px;">';
+    for (var j = 0; j < series.length; j++) {
+      var pct = Math.max(8, Math.round((series[j].value / maxVal) * 100));
+      bars += '<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;min-width:24px;">' +
+        '<span style="font-size:10px;font-weight:700;">' + escHtml(series[j].value) + '</span>' +
+        '<div style="width:100%;max-width:34px;height:' + pct + '%;background:' + color + ';border-radius:6px 6px 2px 2px;"></div>' +
+        '<span style="font-size:9.5px;color:var(--slate-500);text-align:center;">' + escHtml(String(series[j].label).slice(-5)) + '</span></div>';
+    }
+    bars += '</div>';
+  }
+  return '<div class="card"><strong style="font-size:13.5px;">' + escHtml(title) + '</strong>' + bars + '</div>';
+}
+
+// --- 1. OVERVIEW ---
+function renderAdmOverview(data) {
+  var k = data.kpi;
+  var c = data.charts;
+  var box = document.getElementById('admin-content');
+  box.innerHTML =
+    '<div class="kpi-grid">' +
+    '<div class="kpi-card"><div class="kpi-label">Total Penumpang</div><div class="kpi-val">' + k.totalPenumpang + '</div></div>' +
+    '<div class="kpi-card"><div class="kpi-label">Driver (Online / Offline / Verif)</div><div class="kpi-val">' + k.totalDriver + ' <span style="font-size:12px;color:var(--green-700);">(' + k.driverOnline + '/' + k.driverOffline + '/' + k.driverMenungguVerifikasi + ')</span></div></div>' +
+    '<div class="kpi-card"><div class="kpi-label">Kendaraan Terdaftar</div><div class="kpi-val">' + k.kendaraanTerdaftar + '</div></div>' +
+    '<div class="kpi-card"><div class="kpi-label">Pesanan (Baru / Jalan / Selesai / Batal)</div><div class="kpi-val" style="font-size:15px;">' + k.pesananBaru + ' / ' + k.pesananBerlangsung + ' / ' + k.pesananSelesai + ' / ' + k.pesananDibatalkan + '</div></div>' +
+    '<div class="kpi-card"><div class="kpi-label">Total Transaksi & Omzet</div><div class="kpi-val" style="font-size:16px;">' + k.totalTransaksi + ' &bull; ' + formatRp(k.totalOmzet) + '</div></div>' +
+    '<div class="kpi-card"><div class="kpi-label">Komisi Aplikasi</div><div class="kpi-val" style="color:var(--green-700);">' + formatRp(k.komisiAplikasi) + '</div></div>' +
+    '</div>' +
+    '<div class="charts-grid">' +
+    renderSvgBarChart('Grafik Pemesanan per Periode', c.ordersByDate, '#16A34A') +
+    renderSvgBarChart('Grafik Komisi Pendapatan Aplikasi', c.revenueByDate, '#15803D') +
+    renderSvgBarChart('Grafik Aktivitas Driver', c.driverActivity, '#0EA5E9') +
+    renderSvgBarChart('Grafik Pertumbuhan Penumpang', c.passengerGrowth, '#F59E0B') +
+    '</div>' +
+    '<div class="card"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">' +
+    '<div><strong>Peta Monitoring Operasional Halmahera Timur</strong>' +
+    '<div style="font-size:11.5px;color:var(--slate-500);">Pantau armada Online Standby, Penjemputan, Pengantaran, dan koordinat terakhir armada.</div></div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+    '<span class="badge badge-green">Online Standby: ' + data.monitoring.drivers.filter(function(x) { return x.statusTugas === 'ONLINE_STANDBY'; }).length + '</span>' +
+    '<span class="badge badge-amber">Penjemputan: ' + data.monitoring.drivers.filter(function(x) { return x.statusTugas === 'PENJEMPUTAN'; }).length + '</span>' +
+    '<span class="badge" style="background:#DBEAFE;color:#1D4ED8;">Pengantaran: ' + data.monitoring.drivers.filter(function(x) { return x.statusTugas === 'PENGANTARAN'; }).length + '</span>' +
+    '<span class="badge badge-slate">Offline: ' + data.monitoring.drivers.filter(function(x) { return x.statusTugas === 'OFFLINE'; }).length + '</span>' +
+    '</div></div>' +
+    '<div id="adm-mon-map" style="height:380px;border-radius:12px;"></div>' +
+    '<div style="margin-top:12px;"><strong>Koordinat Terakhir Armada</strong>' +
+    '<div class="table-wrap" style="margin-top:6px;"><table class="data-table"><thead><tr><th>Driver & Armada</th><th>Status Tugas</th><th>Order Aktif</th><th>Koordinat Terakhir</th><th>Update</th></tr></thead><tbody>' +
+    (data.monitoring.drivers.length ? data.monitoring.drivers.map(function(dr) {
+      var stLbl = dr.statusTugas === 'PENGANTARAN' ? 'Sedang Pengantaran' : (dr.statusTugas === 'PENJEMPUTAN' ? 'Menuju / Penjemputan' : (dr.statusTugas === 'ONLINE_STANDBY' ? 'Online Standby' : 'Offline'));
+      var stCls = dr.statusTugas === 'PENGANTARAN' ? 'background:#DBEAFE;color:#1D4ED8;' : (dr.statusTugas === 'PENJEMPUTAN' ? 'background:#FEF3C7;color:#B45309;' : (dr.statusTugas === 'ONLINE_STANDBY' ? 'background:#DCFCE7;color:#166534;' : 'background:#F1F5F9;color:#475569;'));
+      return '<tr style="cursor:pointer;" onclick="focusAdmMonDriver(' + dr.lat + ',' + dr.lng + ')">' +
+        '<td><strong>' + escHtml(dr.nama) + '</strong><br><span style="font-size:11px;color:var(--slate-500);">' + escHtml(dr.merekTipe || dr.kategori) + ' &bull; ' + escHtml(dr.nopol) + '</span></td>' +
+        '<td><span class="badge" style="' + stCls + '">' + escHtml(stLbl) + '</span></td>' +
+        '<td>' + (dr.activeOrderId ? ('<strong>' + escHtml(dr.activeOrderId) + '</strong><br><span style="font-size:11px;">' + escHtml(dr.activeOrderStatus) + '</span>') : '-') + '</td>' +
+        '<td><code>' + (dr.lat ? (dr.lat.toFixed(5) + ', ' + dr.lng.toFixed(5)) : '-') + '</code></td>' +
+        '<td>' + escHtml(formatTimeShort(dr.lastLocationAt)) + '</td></tr>';
+    }).join('') : '<tr><td colspan="5">Belum ada armada terdaftar.</td></tr>') +
+    '</tbody></table></div></div></div>';
+
+  setTimeout(function() {
+    if (AdmState.monMap) { try { AdmState.monMap.remove(); } catch (e) {} }
+    var map = L.map('adm-mon-map').setView([0.75, 128.28], 10);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    AdmState.monMap = map;
+
+    // Kontrol Legenda Keterangan Ikon di dalam Peta
+    var legend = L.control({ position: 'bottomright' });
+    legend.onAdd = function() {
+      var div = L.DomUtil.create('div', 'map-legend-box');
+      div.innerHTML =
+        '<div style="font-weight:800;margin-bottom:4px;">Keterangan Peta Armada</div>' +
+        '<div class="map-legend-item"><span class="map-legend-dot" style="background:#16A34A;"></span><span>Armada Online (Siap)</span></div>' +
+        '<div class="map-legend-item"><span class="map-legend-dot" style="background:#D97706;"></span><span>Sedang Penjemputan</span></div>' +
+        '<div class="map-legend-item"><span class="map-legend-dot" style="background:#2563EB;"></span><span>Sedang Pengantaran</span></div>' +
+        '<div class="map-legend-item"><span class="map-legend-dot" style="background:#64748B;"></span><span>Armada Offline</span></div>' +
+        '<div class="map-legend-item"><span style="width:12px;height:3px;background:#DC2626;display:inline-block;"></span><span>Rute Order Aktif</span></div>';
+      return div;
+    };
+    legend.addTo(map);
+
+    var zones = data.monitoring.zones || [];
+    for (var z = 0; z < zones.length; z++) {
+      if (zones[z].polygon && zones[z].polygon.length >= 3) {
+        L.polygon(zones[z].polygon, { color: '#16A34A', weight: 1.5, fillOpacity: 0.08 }).addTo(map).bindTooltip(zones[z].namaZona);
+      }
+    }
+    var drvs = data.monitoring.drivers || [];
+    for (var d = 0; d < drvs.length; d++) {
+      var dr = drvs[d];
+      if (!dr.lat || !dr.lng) continue;
+      var markerBg = '#64748B';
+      var statusText = 'Offline';
+      if (dr.statusTugas === 'ONLINE_STANDBY') { markerBg = '#16A34A'; statusText = 'Online (Siap)'; }
+      else if (dr.statusTugas === 'PENJEMPUTAN') { markerBg = '#D97706'; statusText = 'Sedang Penjemputan'; }
+      else if (dr.statusTugas === 'PENGANTARAN') { markerBg = '#2563EB'; statusText = 'Sedang Pengantaran'; }
+      var katLow = String(dr.kategori || '').toLowerCase();
+      var icoType = katLow.indexOf('bajaj') >= 0 ? 'bajaj' : (katLow.indexOf('motor') >= 0 ? 'motor' : 'car');
+      var drvIcon = L.divIcon({
+        html: '<div style="background:' + markerBg + ';color:#fff;width:30px;height:30px;border-radius:50%;border:2.5px solid #fff;box-shadow:0 3px 8px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">' + svgIcon(icoType, 15) + '</div>',
+        className: '', iconSize: [30, 30], iconAnchor: [15, 15]
+      });
+      var popHtml = '<strong>' + escHtml(dr.nama) + '</strong> (' + escHtml(dr.nopol) + ')<br>' +
+        'Armada: ' + escHtml(dr.merekTipe || dr.kategori) + '<br>' +
+        'Status: <strong>' + escHtml(statusText) + '</strong>' +
+        (dr.activeOrderId ? ('<br>Order: ' + escHtml(dr.activeOrderId) + ' (' + escHtml(dr.activeOrderStatus) + ')') : '') +
+        '<br>Koordinat: <code>' + dr.lat.toFixed(5) + ', ' + dr.lng.toFixed(5) + '</code>' +
+        '<br>Update: ' + escHtml(formatTimeShort(dr.lastLocationAt));
+      L.marker([dr.lat, dr.lng], { icon: drvIcon }).addTo(map).bindPopup(popHtml);
+    }
+    var ords = data.monitoring.activeOrders || [];
+    for (var o = 0; o < ords.length; o++) {
+      L.polyline([[ords[o].pickupLat, ords[o].pickupLng], [ords[o].tujuanLat, ords[o].tujuanLng]], { color: '#DC2626', weight: 3, dashArray: '6,6' })
+        .addTo(map).bindPopup(escHtml(ords[o].orderId) + ' (' + escHtml(ords[o].statusOrder) + ')');
+    }
+  }, 100);
+}
+
+function focusAdmMonDriver(lat, lng) {
+  if (AdmState.monMap && lat && lng) {
+    AdmState.monMap.setView([lat, lng], 15);
+  }
+}
+
+// --- 2. PENUMPANG ---
+function renderAdmPassengers(res) {
+  var items = res.items || [];
+  var rows = '';
+  for (var i = 0; i < items.length; i++) {
+    var p = items[i];
+    rows += '<tr>' +
+      '<td><strong>' + escHtml(p.userId) + '</strong><br>' + escHtml(p.namaLengkap) + '</td>' +
+      '<td>' + escHtml(p.nomorHP) + '<br><span style="font-size:11px;color:var(--slate-500);">' + escHtml(p.email || '-') + '</span></td>' +
+      '<td><span class="badge ' + (p.statusAkun === 'AKTIF' ? 'badge-green' : 'badge-red') + '">' + escHtml(p.statusAkun) + '</span></td>' +
+      '<td>' +
+      '<button class="btn btn-sm btn-outline" onclick="openAdmPassengerModal(\'' + escHtml(p.userId) + '\',\'' + escHtml(p.namaLengkap).replace(/'/g, '') + '\',\'' + escHtml(p.nomorHP) + '\',\'' + escHtml(p.email) + '\',\'' + escHtml(p.statusAkun) + '\')">Edit / Status</button>' +
+      '</td></tr>';
+  }
+  document.getElementById('admin-content').innerHTML =
+    '<div class="card" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;">' +
+    '<div style="display:flex;gap:6px;flex:1;min-width:220px;"><input id="adm-pax-q" class="form-input" placeholder="Cari nama / HP / ID penumpang...">' +
+    '<button class="btn btn-sm btn-primary" onclick="searchAdmPassengers()">Cari</button></div>' +
+    '<button class="btn btn-sm btn-primary" onclick="openAdmPassengerModal(\'\',\'\',\'\',\'\',\'AKTIF\')">+ Tambah Penumpang</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>ID & Nama</th><th>Kontak</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="4">Tidak ada data penumpang.</td></tr>') + '</tbody></table></div>';
+}
+
+function searchAdmPassengers() {
+  var q = document.getElementById('adm-pax-q').value;
+  apiCall('adminListPassengers', { search: q, limit: 50 }).then(renderAdmPassengers);
+}
+
+function openAdmPassengerModal(id, nama, hp, email, status) {
+  openModal(
+    '<h3 style="margin:0 0 10px;">' + (id ? 'Edit Penumpang ' + escHtml(id) : 'Tambah Penumpang Baru') + '</h3>' +
+    '<div class="form-group"><label class="form-label">Nama Lengkap</label><input id="ap-nama" class="form-input" value="' + escHtml(nama) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Nomor HP</label><input id="ap-hp" class="form-input" value="' + escHtml(hp) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Email</label><input id="ap-email" class="form-input" value="' + escHtml(email) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Status Akun</label><select id="ap-st" class="form-select">' +
+    '<option value="AKTIF" ' + (status === 'AKTIF' ? 'selected' : '') + '>AKTIF</option>' +
+    '<option value="NONAKTIF" ' + (status === 'NONAKTIF' ? 'selected' : '') + '>NONAKTIF</option>' +
+    '<option value="DIBLOKIR" ' + (status === 'DIBLOKIR' ? 'selected' : '') + '>DIBLOKIR</option></select></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="saveAdmPassenger(\'' + escHtml(id) + '\')">Simpan</button></div>'
+  );
+}
+
+function saveAdmPassenger(id) {
+  apiCall('adminSavePassenger', {
+    userId: id,
+    namaLengkap: document.getElementById('ap-nama').value,
+    nomorHP: document.getElementById('ap-hp').value,
+    email: document.getElementById('ap-email').value,
+    statusAkun: document.getElementById('ap-st').value
+  }).then(function() {
+    closeModal();
+    showToast('Data penumpang disimpan!', 'success');
+    loadAdminTab('PASSENGERS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- 3. DRIVER & VERIFIKASI / CEK FISIK ---
+function renderAdmDrivers(res) {
+  var items = res.items || [];
+  window._admDriversCache = items;
+  var rows = '';
+  for (var i = 0; i < items.length; i++) {
+    var d = items[i].profile;
+    var u = items[i].user || {};
+    rows += '<tr>' +
+      '<td><strong>' + escHtml(d.driverId) + '</strong><br>' + escHtml(u.namaLengkap || '-') + '<br><span style="font-size:11px;color:var(--slate-500);">' + escHtml(u.nomorHP || '') + '</span></td>' +
+      '<td><strong>' + escHtml(d.merekTipe) + '</strong> (' + escHtml(d.warnaKendaraan) + ')<br><span class="badge badge-slate">' + escHtml(d.nomorPolisi) + '</span> &bull; Maks ' + d.kapasitasDewasa + ' org' +
+      (d.pengajuanUbahKendaraan ? '<br><span class="badge badge-amber">Ada pengajuan ubah kendaraan!</span>' : '') + '</td>' +
+      '<td><span class="badge ' + (d.statusPendaftaran === 'DISETUJUI' ? 'badge-green' : 'badge-amber') + '">' + escHtml(d.statusPendaftaran) + '</span><br>' +
+      '<span style="font-size:11px;">Akun: ' + escHtml(u.statusAkun || '-') + ' | ' + escHtml(d.statusOnline) + ' | Cek: ' + escHtml(d.hasilCekFisik || '-') + '</span></td>' +
+      '<td><div style="display:flex;flex-wrap:wrap;gap:4px;">' +
+      '<button class="btn btn-sm btn-outline" onclick="openDriverVerifyModal(' + i + ')">Verifikasi & Cek Fisik</button>' +
+      '<button class="btn btn-sm btn-secondary" onclick="openDriverStatusModal(' + i + ')">Status / Edit</button>' +
+      '</div></td></tr>';
+  }
+  document.getElementById('admin-content').innerHTML =
+    '<div class="card" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;">' +
+    '<div style="display:flex;gap:6px;flex:1;min-width:220px;"><input id="adm-drv-q" class="form-input" placeholder="Cari driver / nopol...">' +
+    '<button class="btn btn-sm btn-primary" onclick="apiCall(\'adminListDrivers\',{search:document.getElementById(\'adm-drv-q\').value}).then(renderAdmDrivers)">Cari</button></div>' +
+    '<button class="btn btn-sm btn-primary" onclick="openAddDriverModal()">+ Tambah Driver</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Driver</th><th>Kendaraan</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="4">Tidak ada driver.</td></tr>') + '</tbody></table></div>';
+}
+
+function openDriverVerifyModal(idx) {
+  var item = window._admDriversCache[idx];
+  var d = item.profile;
+  var u = item.user || {};
+  openModal(
+    '<h3 style="margin:0 0 8px;">Pemeriksaan Driver ' + escHtml(d.driverId) + '</h3>' +
+    '<div class="card" style="font-size:12px;">' +
+    '<div><strong>Nama / HP:</strong> ' + escHtml(u.namaLengkap) + ' (' + escHtml(u.nomorHP) + ')</div>' +
+    '<div><strong>NIK KTP:</strong> ' + escHtml(d.nikKtp) + ' | <strong>SIM:</strong> ' + escHtml(d.nomorSim) + ' | <strong>STNK:</strong> ' + escHtml(d.nomorStnk) + '</div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">' +
+    (d.fotoKtpUrl ? '<a class="btn btn-sm btn-outline" target="_blank" href="' + escHtml(d.fotoKtpUrl) + '">Lihat KTP</a>' : '<span class="badge badge-red">KTP belum diunggah</span>') +
+    (d.fotoSimUrl ? '<a class="btn btn-sm btn-outline" target="_blank" href="' + escHtml(d.fotoSimUrl) + '">Lihat SIM</a>' : '<span class="badge badge-red">SIM belum diunggah</span>') +
+    (d.fotoStnkUrl ? '<a class="btn btn-sm btn-outline" target="_blank" href="' + escHtml(d.fotoStnkUrl) + '">Lihat STNK</a>' : '<span class="badge badge-red">STNK belum diunggah</span>') +
+    (d.fotoKendaraanUrl ? '<a class="btn btn-sm btn-outline" target="_blank" href="' + escHtml(d.fotoKendaraanUrl) + '">Foto Kendaraan</a>' : '') +
+    '</div></div>' +
+    '<div class="card"><strong>1. Verifikasi Administrasi Dokumen</strong>' +
+    '<input id="ver-catatan" class="form-input" placeholder="Catatan pemeriksaan / dokumen perlu diperbaiki..." value="' + escHtml(d.catatanAdmin) + '" style="margin:6px 0;">' +
+    '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+    '<button class="btn btn-sm btn-primary" onclick="doVerifyDocs(\'' + escHtml(d.driverId) + '\',\'DISETUJUI_ADMIN\')">Setujui Admin</button>' +
+    '<button class="btn btn-sm btn-amber" onclick="doVerifyDocs(\'' + escHtml(d.driverId) + '\',\'PERLU_PERBAIKAN_DOKUMEN\')">Minta Perbaikan</button>' +
+    '<button class="btn btn-sm btn-danger" onclick="doVerifyDocs(\'' + escHtml(d.driverId) + '\',\'DITOLAK\')">Tolak</button></div></div>' +
+    '<div class="card"><strong>2. Jadwal Pemeriksaan Fisik Kendaraan</strong>' +
+    '<div class="form-grid-2" style="margin-top:6px;"><input id="chk-jadwal" class="form-input" placeholder="Tgl & Jam (mis: 2026-12-05 09:00)" value="' + escHtml(d.jadwalCekFisik) + '">' +
+    '<input id="chk-lokasi" class="form-input" placeholder="Lokasi Posko Cek" value="' + escHtml(d.lokasiCekFisik || 'Posko Dishub Kota Maba') + '"></div>' +
+    '<button class="btn btn-sm btn-outline" style="margin-top:6px;" onclick="doScheduleInsp(\'' + escHtml(d.driverId) + '\')">Kirim Jadwal Cek Fisik</button></div>' +
+    '<div class="card"><strong>3. Checklist & Hasil Pemeriksaan Fisik</strong>' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;font-size:12px;margin:6px 0;">' +
+    '<label><input type="checkbox" id="cf-rem" checked> Rem & Ban Layak</label>' +
+    '<label><input type="checkbox" id="cf-lampu" checked> Lampu & Sein</label>' +
+    '<label><input type="checkbox" id="cf-surat" checked> Fisik Cocok STNK</label>' +
+    '<label><input type="checkbox" id="cf-bersih" checked> Bersih & Nyaman</label></div>' +
+    '<div class="form-group"><label class="form-label">Foto Hasil Pemeriksaan</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'INSP\',\'cf-foto-url\',null,false)"><input type="hidden" id="cf-foto-url" value="' + escHtml(d.fotoHasilCekUrl) + '"></div>' +
+    '<select id="cf-hasil" class="form-select" style="margin-bottom:6px;"><option value="LULUS">LULUS & AKTIFKAN AKUN DRIVER</option><option value="PERLU_PERBAIKAN">PERLU PERBAIKAN KENDARAAN</option><option value="CEK_ULANG">JADWALKAN CEK ULANG</option><option value="DITOLAK">TOLAK KENDARAAN</option></select>' +
+    '<button class="btn btn-sm btn-primary btn-block" onclick="doRecordInsp(\'' + escHtml(d.driverId) + '\')">Simpan Hasil Pemeriksaan Fisik</button></div>' +
+    '<button class="btn btn-secondary btn-block" onclick="closeModal()">Tutup</button>'
+  );
+}
+
+function doVerifyDocs(driverId, st) {
+  apiCall('adminVerifyDriverDocs', { driverId: driverId, statusPendaftaran: st, catatanAdmin: document.getElementById('ver-catatan').value }).then(function() {
+    showToast('Status dokumen diperbarui: ' + st, 'success');
+    closeModal();
+    loadAdminTab('DRIVERS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function doScheduleInsp(driverId) {
+  apiCall('adminScheduleInspection', { driverId: driverId, jadwalCekFisik: document.getElementById('chk-jadwal').value, lokasiCekFisik: document.getElementById('chk-lokasi').value }).then(function() {
+    showToast('Jadwal cek fisik dikirim ke driver!', 'success');
+    closeModal();
+    loadAdminTab('DRIVERS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function doRecordInsp(driverId) {
+  apiCall('adminRecordInspection', {
+    driverId: driverId,
+    hasilCekFisik: document.getElementById('cf-hasil').value,
+    fotoHasilCekUrl: document.getElementById('cf-foto-url').value,
+    catatanAdmin: document.getElementById('ver-catatan').value,
+    checklistFisik: {
+      rem: document.getElementById('cf-rem').checked,
+      lampu: document.getElementById('cf-lampu').checked,
+      surat: document.getElementById('cf-surat').checked,
+      bersih: document.getElementById('cf-bersih').checked
+    }
+  }).then(function() {
+    showToast('Hasil pemeriksaan fisik dicatat!', 'success');
+    closeModal();
+    loadAdminTab('DRIVERS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openDriverStatusModal(idx) {
+  var item = window._admDriversCache[idx];
+  var d = item.profile;
+  var u = item.user || {};
+  openModal(
+    '<h3 style="margin:0 0 10px;">Kelola Driver ' + escHtml(d.driverId) + '</h3>' +
+    '<div class="form-group"><label class="form-label">Status Akun</label><select id="ds-akun" class="form-select">' +
+    '<option value="AKTIF" ' + (u.statusAkun === 'AKTIF' ? 'selected' : '') + '>AKTIF</option>' +
+    '<option value="NONAKTIF" ' + (u.statusAkun === 'NONAKTIF' ? 'selected' : '') + '>NONAKTIF</option>' +
+    '<option value="DITANGGUHKAN" ' + (u.statusAkun === 'DITANGGUHKAN' ? 'selected' : '') + '>DITANGGUHKAN</option>' +
+    '<option value="DIBLOKIR" ' + (u.statusAkun === 'DIBLOKIR' ? 'selected' : '') + '>DIBLOKIR</option></select></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Nomor Polisi</label><input id="ds-nopol" class="form-input" value="' + escHtml(d.nomorPolisi) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Kapasitas Dewasa</label><input id="ds-cap" type="number" class="form-input" value="' + d.kapasitasDewasa + '"></div></div>' +
+    (d.pengajuanUbahKendaraan ? '<div class="card" style="background:var(--amber-50);"><strong>Pengajuan Ubah Kendaraan:</strong> ' + escHtml(d.pengajuanUbahKendaraan.merekTipe) + ' (' + escHtml(d.pengajuanUbahKendaraan.nomorPolisi) + ')<br><label><input type="checkbox" id="ds-approve-veh" checked> Setujui perubahan kendaraan ini</label></div>' : '') +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="saveAdmDriverStatus(\'' + escHtml(d.driverId) + '\')">Simpan</button></div>'
+  );
+}
+
+function saveAdmDriverStatus(driverId) {
+  var chk = document.getElementById('ds-approve-veh');
+  apiCall('adminSaveDriver', {
+    driverId: driverId,
+    statusAkun: document.getElementById('ds-akun').value,
+    nomorPolisi: document.getElementById('ds-nopol').value,
+    kapasitasDewasa: Number(document.getElementById('ds-cap').value),
+    approveVehicleChange: chk ? chk.checked : false
+  }).then(function() {
+    closeModal();
+    showToast('Data driver diperbarui!', 'success');
+    loadAdminTab('DRIVERS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openAddDriverModal() {
+  var services = (AppState.bootstrap && AppState.bootstrap.services) ? AppState.bootstrap.services : [];
+  var opts = services.map(function(s) { return '<option value="' + escHtml(s.serviceId) + '">' + escHtml(s.namaLayanan) + '</option>'; }).join('');
+  openModal(
+    '<h3 style="margin:0 0 10px;">Tambah Driver Baru (Langsung Aktif)</h3>' +
+    '<div class="form-group"><label class="form-label">Nama Lengkap</label><input id="ad-nama" class="form-input"></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Nomor HP</label><input id="ad-hp" class="form-input"></div>' +
+    '<div class="form-group"><label class="form-label">PIN</label><input id="ad-pin" class="form-input" value="123456"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">NIK KTP</label><input id="ad-nik" class="form-input"></div>' +
+    '<div class="form-group"><label class="form-label">No. SIM</label><input id="ad-sim" class="form-input"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">No. STNK</label><input id="ad-stnk" class="form-input"></div>' +
+    '<div class="form-group"><label class="form-label">Layanan</label><select id="ad-srv" class="form-select">' + opts + '</select></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Merek & Tipe</label><input id="ad-merek" class="form-input"></div>' +
+    '<div class="form-group"><label class="form-label">Nomor Polisi</label><input id="ad-nopol" class="form-input"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Warna</label><input id="ad-warna" class="form-input"></div>' +
+    '<div class="form-group"><label class="form-label">Kapasitas Dewasa</label><input id="ad-cap" type="number" class="form-input" value="4"></div></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="submitAdmAddDriver()">Simpan & Aktifkan</button></div>'
+  );
+}
+
+function submitAdmAddDriver() {
+  apiCall('adminSaveDriver', {
+    namaLengkap: document.getElementById('ad-nama').value,
+    nomorHP: document.getElementById('ad-hp').value,
+    pin: document.getElementById('ad-pin').value,
+    nikKtp: document.getElementById('ad-nik').value,
+    nomorSim: document.getElementById('ad-sim').value,
+    nomorStnk: document.getElementById('ad-stnk').value,
+    serviceId: document.getElementById('ad-srv').value,
+    merekTipe: document.getElementById('ad-merek').value,
+    nomorPolisi: document.getElementById('ad-nopol').value,
+    warnaKendaraan: document.getElementById('ad-warna').value,
+    kapasitasDewasa: Number(document.getElementById('ad-cap').value),
+    tahunKendaraan: '2023',
+    alamatLengkap: 'Halmahera Timur',
+    autoApprove: true
+  }).then(function() {
+    closeModal();
+    showToast('Driver ditambahkan dan diaktifkan!', 'success');
+    loadAdminTab('DRIVERS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- 4. PESANAN ---
+function renderAdmOrders(res) {
+  var items = res.items || [];
+  var rows = '';
+  for (var i = 0; i < items.length; i++) {
+    var d = items[i];
+    var o = d.order;
+    rows += '<tr>' +
+      '<td><strong>' + escHtml(o.orderId) + '</strong><br><span style="font-size:11px;color:var(--slate-500);">' + escHtml(formatTimeShort(o.createdAt)) + '</span></td>' +
+      '<td>' + escHtml(d.passenger ? d.passenger.namaLengkap : o.passengerId) + '<br><span style="font-size:11px;">' + o.jumlahDewasa + ' dewasa &bull; ' + escHtml(d.service ? d.service.namaLayanan : '') + '</span></td>' +
+      '<td>' + (d.driver ? (escHtml(d.driver.namaLengkap) + ' (' + escHtml(d.driver.nomorPolisi) + ')') : '<span class="badge badge-amber">Belum ada driver</span>') + '</td>' +
+      '<td><span style="font-size:11.5px;">' + escHtml(o.pickupAlamat) + ' &rarr; ' + escHtml(o.tujuanAlamat) + '</span><br><strong>' + formatRp(o.totalTarif) + '</strong> (' + escHtml(o.metodeBayar) + ')</td>' +
+      '<td><span class="badge ' + (o.statusOrder === 'SELESAI' ? 'badge-green' : (o.statusOrder === 'DIBATALKAN' ? 'badge-red' : 'badge-amber')) + '">' + escHtml(o.statusOrder) + '</span></td>' +
+      '<td><button class="btn btn-sm btn-outline" onclick="openAdmOrderActionModal(\'' + escHtml(o.orderId) + '\')">Kelola</button></td></tr>';
+  }
+  document.getElementById('admin-content').innerHTML =
+    '<div class="card" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
+    '<input id="ao-q" class="form-input" style="max-width:220px;" placeholder="Cari ID order / alamat...">' +
+    '<select id="ao-st" class="form-select" style="max-width:190px;"><option value="ALL">Semua Status</option><option value="MENUNGGU_DRIVER">Menunggu Driver</option><option value="DITERIMA">Diterima</option><option value="MENUJU_PENJEMPUTAN">Menuju Jemput</option><option value="TIBA">Tiba</option><option value="BERLANGSUNG">Berlangsung</option><option value="SELESAI">Selesai</option><option value="DIBATALKAN">Dibatalkan</option></select>' +
+    '<input id="ao-dt" type="date" class="form-input" style="max-width:160px;">' +
+    '<button class="btn btn-sm btn-primary" onclick="filterAdmOrders()">Filter</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Order</th><th>Penumpang</th><th>Driver</th><th>Rute & Tarif</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="6">Tidak ada pesanan.</td></tr>') + '</tbody></table></div>';
+}
+
+function filterAdmOrders() {
+  apiCall('adminListOrders', {
+    search: document.getElementById('ao-q').value,
+    status: document.getElementById('ao-st').value,
+    date: document.getElementById('ao-dt').value,
+    limit: 50
+  }).then(renderAdmOrders);
+}
+
+function openAdmOrderActionModal(orderId) {
+  Promise.all([apiCall('getOrderDetail', { orderId: orderId }), apiCall('adminListDrivers', { status: 'DISETUJUI', limit: 100 })]).then(function(res) {
+    var det = res[0];
+    var drvs = res[1].items || [];
+    var drvOpts = drvs.map(function(x) {
+      return '<option value="' + escHtml(x.profile.driverId) + '">' + escHtml(x.user ? x.user.namaLengkap : x.profile.driverId) + ' (' + escHtml(x.profile.nomorPolisi) + ', maks ' + x.profile.kapasitasDewasa + ' org)</option>';
+    }).join('');
+    openModal(
+      '<h3 style="margin:0 0 10px;">Kelola Pesanan ' + escHtml(orderId) + '</h3>' +
+      '<div class="card" style="font-size:12px;">Status: <strong>' + escHtml(det.order.statusOrder) + '</strong><br>' +
+      'Jemput: ' + escHtml(det.order.pickupAlamat) + '<br>Tujuan: ' + escHtml(det.order.tujuanAlamat) + '</div>' +
+      '<div class="form-group"><label class="form-label">Tugaskan / Alihkan Driver Manual</label><select id="ao-drv-id" class="form-select">' + drvOpts + '</select>' +
+      '<button class="btn btn-sm btn-primary" style="margin-top:6px;" onclick="doAdmOrderManage(\'' + escHtml(orderId) + '\',\'ASSIGN_DRIVER\')">Tugaskan Driver Terpilih</button></div>' +
+      '<hr style="border:none;border-top:1px solid var(--slate-200);margin:10px 0;">' +
+      '<div class="form-group"><label class="form-label">Batalkan Pesanan oleh Admin</label><input id="ao-cancel-rsn" class="form-input" placeholder="Alasan pembatalan...">' +
+      '<button class="btn btn-sm btn-danger" style="margin-top:6px;" onclick="doAdmOrderManage(\'' + escHtml(orderId) + '\',\'CANCEL_ORDER\')">Batalkan Pesanan</button></div>' +
+      '<button class="btn btn-secondary btn-block" onclick="closeModal()">Tutup</button>'
+    );
+  });
+}
+
+function doAdmOrderManage(orderId, actionType) {
+  apiCall('adminManageOrder', {
+    orderId: orderId,
+    actionType: actionType,
+    driverId: document.getElementById('ao-drv-id') ? document.getElementById('ao-drv-id').value : '',
+    alasan: document.getElementById('ao-cancel-rsn') ? document.getElementById('ao-cancel-rsn').value : ''
+  }).then(function() {
+    closeModal();
+    showToast('Pesanan berhasil diperbarui!', 'success');
+    loadAdminTab('ORDERS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- 5. WILAYAH OPERASIONAL & EDITOR POLYGON ---
+function renderAdmZones(zones) {
+  window._admZonesCache = zones || [];
+  var rows = '';
+  for (var i = 0; i < zones.length; i++) {
+    var z = zones[i];
+    rows += '<tr>' +
+      '<td><strong>' + escHtml(z.zonaId) + '</strong><br>' + escHtml(z.namaZona) + '</td>' +
+      '<td>Pusat: ' + z.pusatLat + ', ' + z.pusatLng + '<br>Radius: ' + z.radiusKm + ' km &bull; ' + (z.polygon ? z.polygon.length : 0) + ' titik polygon</td>' +
+      '<td>' + escHtml(z.aturanLuarWilayah) + ' (x' + z.pengaliTarif + ')</td>' +
+      '<td><span class="badge ' + (z.statusAktif === 'AKTIF' ? 'badge-green' : 'badge-red') + '">' + escHtml(z.statusAktif) + '</span></td>' +
+      '<td><button class="btn btn-sm btn-outline" onclick="openZoneModal(' + i + ')">Edit / Peta Polygon</button> ' +
+      '<button class="btn btn-sm btn-danger" onclick="deleteAdmZone(\'' + escHtml(z.zonaId) + '\')">Hapus</button></td></tr>';
+  }
+  document.getElementById('admin-content').innerHTML =
+    '<div class="card" style="display:flex;justify-content:space-between;align-items:center;">' +
+    '<div><strong>Manajemen Wilayah Kabupaten Halmahera Timur</strong><br><span style="font-size:12px;color:var(--slate-500);">Atur polygon batas geografis, radius layanan, dan aturan luar wilayah.</span></div>' +
+    '<button class="btn btn-sm btn-primary" onclick="openZoneModal(-1)">+ Tambah Zona</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Zona</th><th>Koordinat & Radius</th><th>Aturan Luar Wilayah</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
+function openZoneModal(idx) {
+  var z = idx >= 0 ? window._admZonesCache[idx] : {
+    zonaId: '', namaZona: '', kabupaten: 'Halmahera Timur', pusatLat: 0.7069, pusatLng: 128.2886,
+    radiusKm: 20, polygon: [], aturanLuarWilayah: 'IZINKAN_SURCHARGE',
+    pesanLuarWilayah: 'Area di luar batas zona utama, penyesuaian tarif berlaku.', pengaliTarif: 1.0, statusAktif: 'AKTIF'
+  };
+  AdmState.zonePolygonPts = (z.polygon || []).slice();
+  openModal(
+    '<h3 style="margin:0 0 8px;">' + (z.zonaId ? 'Edit Zona ' + escHtml(z.zonaId) : 'Tambah Zona Operasional') + '</h3>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Nama Zona</label><input id="zn-nama" class="form-input" value="' + escHtml(z.namaZona) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Kabupaten</label><input id="zn-kab" class="form-input" value="' + escHtml(z.kabupaten) + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Pusat Lat</label><input id="zn-lat" type="number" step="any" class="form-input" value="' + z.pusatLat + '"></div>' +
+    '<div class="form-group"><label class="form-label">Pusat Lng</label><input id="zn-lng" type="number" step="any" class="form-input" value="' + z.pusatLng + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Radius (Km)</label><input id="zn-rad" type="number" class="form-input" value="' + z.radiusKm + '"></div>' +
+    '<div class="form-group"><label class="form-label">Pengali Tarif</label><input id="zn-mult" type="number" step="0.05" class="form-input" value="' + z.pengaliTarif + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Aturan Luar Wilayah</label><select id="zn-rule" class="form-select">' +
+    '<option value="IZINKAN_SURCHARGE" ' + (z.aturanLuarWilayah === 'IZINKAN_SURCHARGE' ? 'selected' : '') + '>Izinkan + Penyesuaian Tarif</option>' +
+    '<option value="TOLAK" ' + (z.aturanLuarWilayah === 'TOLAK' ? 'selected' : '') + '>Tolak Pesanan di Luar Batas</option>' +
+    '<option value="IZINKAN" ' + (z.aturanLuarWilayah === 'IZINKAN' ? 'selected' : '') + '>Izinkan Tanpa Tambahan</option></select></div>' +
+    '<div class="form-group"><label class="form-label">Status Zona</label><select id="zn-st" class="form-select">' +
+    '<option value="AKTIF" ' + (z.statusAktif === 'AKTIF' ? 'selected' : '') + '>AKTIF</option>' +
+    '<option value="NONAKTIF" ' + (z.statusAktif === 'NONAKTIF' ? 'selected' : '') + '>NONAKTIF</option></select></div></div>' +
+    '<div class="form-group"><label class="form-label">Pesan Pemberitahuan Luar Area</label><input id="zn-msg" class="form-input" value="' + escHtml(z.pesanLuarWilayah) + '"></div>' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;"><strong style="font-size:12px;">Klik Peta untuk Gambar Batas Polygon (' + AdmState.zonePolygonPts.length + ' titik)</strong>' +
+    '<button class="btn btn-sm btn-secondary" onclick="AdmState.zonePolygonPts=[];redrawZoneEditorPoly();">Reset Polygon</button></div>' +
+    '<div id="zone-editor-map" style="height:220px;border-radius:10px;margin-bottom:10px;"></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="saveAdmZone(\'' + escHtml(z.zonaId) + '\')">Simpan Zona</button></div>'
+  );
+
+  setTimeout(function() {
+    var m = L.map('zone-editor-map').setView([z.pusatLat, z.pusatLng], 10);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(m);
+    AdmState.zoneEditorMap = m;
+    AdmState.zonePolyLayer = null;
+    redrawZoneEditorPoly();
+    m.on('click', function(ev) {
+      AdmState.zonePolygonPts.push([Math.round(ev.latlng.lat * 10000) / 10000, Math.round(ev.latlng.lng * 10000) / 10000]);
+      redrawZoneEditorPoly();
+    });
+  }, 120);
+}
+
+function redrawZoneEditorPoly() {
+  var m = AdmState.zoneEditorMap;
+  if (!m) return;
+  if (AdmState.zonePolyLayer) m.removeLayer(AdmState.zonePolyLayer);
+  if (AdmState.zonePolygonPts.length >= 2) {
+    AdmState.zonePolyLayer = L.polygon(AdmState.zonePolygonPts, { color: '#16A34A', weight: 2, fillOpacity: 0.2 }).addTo(m);
+  }
+}
+
+function saveAdmZone(zonaId) {
+  apiCall('adminSaveZone', {
+    zonaId: zonaId,
+    namaZona: document.getElementById('zn-nama').value,
+    kabupaten: document.getElementById('zn-kab').value,
+    pusatLat: Number(document.getElementById('zn-lat').value),
+    pusatLng: Number(document.getElementById('zn-lng').value),
+    radiusKm: Number(document.getElementById('zn-rad').value),
+    pengaliTarif: Number(document.getElementById('zn-mult').value),
+    aturanLuarWilayah: document.getElementById('zn-rule').value,
+    statusAktif: document.getElementById('zn-st').value,
+    pesanLuarWilayah: document.getElementById('zn-msg').value,
+    polygon: AdmState.zonePolygonPts
+  }).then(function() {
+    closeModal();
+    showToast('Zona operasional berhasil disimpan!', 'success');
+    loadAdminTab('ZONES', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function deleteAdmZone(zonaId) {
+  if (!confirm('Hapus zona ' + zonaId + '?')) return;
+  apiCall('adminDeleteZone', { zonaId: zonaId }).then(function() {
+    showToast('Zona dihapus.', 'warn');
+    loadAdminTab('ZONES', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- 6. LAYANAN & KENDARAAN ---
+function renderAdmServices(services) {
+  window._admServicesCache = services || [];
+  var rows = '';
+  for (var i = 0; i < services.length; i++) {
+    var s = services[i];
+    rows += '<tr><td><strong>' + escHtml(s.serviceId) + '</strong> (' + escHtml(s.kodeLayanan) + ')<br>' + escHtml(s.namaLayanan) + '</td>' +
+      '<td>' + escHtml(s.kategoriKendaraan) + '<br>Maks: <strong>' + s.kapasitasMaxDewasa + ' dewasa</strong></td>' +
+      '<td>' + escHtml(s.persyaratan) + '<br><span style="font-size:11px;">Titik Singgah: ' + (s.izinkanTitipSinggah ? 'YA' : 'TIDAK') + '</span></td>' +
+      '<td><span class="badge ' + (s.statusTersedia === 'AKTIF' ? 'badge-green' : 'badge-red') + '">' + escHtml(s.statusTersedia) + '</span></td>' +
+      '<td><button class="btn btn-sm btn-outline" onclick="openServiceModal(' + i + ')">Edit</button></td></tr>';
+  }
+  document.getElementById('admin-content').innerHTML =
+    '<div class="card" style="display:flex;justify-content:space-between;align-items:center;"><strong>Pengaturan Layanan, Kategori & Kapasitas Penumpang Dewasa</strong>' +
+    '<button class="btn btn-sm btn-primary" onclick="openServiceModal(-1)">+ Tambah Layanan</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Layanan</th><th>Kategori & Kapasitas</th><th>Persyaratan</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
+function openServiceModal(idx) {
+  var s = idx >= 0 ? window._admServicesCache[idx] : {
+    serviceId: '', kodeLayanan: '', namaLayanan: '', kategoriKendaraan: '', kapasitasMaxDewasa: 4,
+    persyaratan: '', ikonTipe: 'car', urutanTampil: 4, statusTersedia: 'AKTIF', izinkanTitipSinggah: true
+  };
+  openModal(
+    '<h3 style="margin:0 0 10px;">' + (s.serviceId ? 'Edit Layanan ' + escHtml(s.serviceId) : 'Tambah Layanan Baru') + '</h3>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Kode Layanan</label><input id="sv-kode" class="form-input" value="' + escHtml(s.kodeLayanan) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Nama Layanan</label><input id="sv-nama" class="form-input" value="' + escHtml(s.namaLayanan) + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Kategori Kendaraan</label><input id="sv-kat" class="form-input" value="' + escHtml(s.kategoriKendaraan) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Kapasitas Max Dewasa</label><input id="sv-cap" type="number" class="form-input" value="' + s.kapasitasMaxDewasa + '"></div></div>' +
+    '<div class="form-group"><label class="form-label">Persyaratan Kendaraan</label><input id="sv-syarat" class="form-input" value="' + escHtml(s.persyaratan) + '"></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Ikon</label><select id="sv-ikon" class="form-select"><option value="motor" ' + (s.ikonTipe === 'motor' ? 'selected' : '') + '>Motor</option><option value="bajaj" ' + (s.ikonTipe === 'bajaj' ? 'selected' : '') + '>Bajaj</option><option value="car" ' + (s.ikonTipe === 'car' ? 'selected' : '') + '>Mobil</option><option value="van" ' + (s.ikonTipe === 'van' ? 'selected' : '') + '>Minibus / Besar</option></select></div>' +
+    '<div class="form-group"><label class="form-label">Urutan Tampil</label><input id="sv-urutan" type="number" class="form-input" value="' + s.urutanTampil + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Status</label><select id="sv-st" class="form-select"><option value="AKTIF" ' + (s.statusTersedia === 'AKTIF' ? 'selected' : '') + '>AKTIF</option><option value="NONAKTIF" ' + (s.statusTersedia === 'NONAKTIF' ? 'selected' : '') + '>NONAKTIF</option></select></div>' +
+    '<div class="form-group"><label class="form-label">Izinkan Titik Singgah</label><select id="sv-stop" class="form-select"><option value="1" ' + (s.izinkanTitipSinggah ? 'selected' : '') + '>YA</option><option value="0" ' + (!s.izinkanTitipSinggah ? 'selected' : '') + '>TIDAK</option></select></div></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="saveAdmService(\'' + escHtml(s.serviceId) + '\')">Simpan</button></div>'
+  );
+}
+
+function saveAdmService(serviceId) {
+  apiCall('adminSaveService', {
+    serviceId: serviceId,
+    kodeLayanan: document.getElementById('sv-kode').value,
+    namaLayanan: document.getElementById('sv-nama').value,
+    kategoriKendaraan: document.getElementById('sv-kat').value,
+    kapasitasMaxDewasa: Number(document.getElementById('sv-cap').value),
+    persyaratan: document.getElementById('sv-syarat').value,
+    ikonTipe: document.getElementById('sv-ikon').value,
+    urutanTampil: Number(document.getElementById('sv-urutan').value),
+    statusTersedia: document.getElementById('sv-st').value,
+    izinkanTitipSinggah: document.getElementById('sv-stop').value === '1'
+  }).then(function() {
+    closeModal();
+    showToast('Layanan berhasil disimpan!', 'success');
+    loadAdminTab('SERVICES', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- 7. TARIF & KOMISI ---
+function renderAdmTariffs(tariffs, services, zones) {
+  window._admTariffsCache = { tariffs: tariffs, services: services, zones: zones };
+  var rows = '';
+  for (var i = 0; i < tariffs.length; i++) {
+    var t = tariffs[i];
+    rows += '<tr><td><strong>' + escHtml(t.tarifId) + '</strong><br>' + escHtml(t.serviceId) + ' &bull; Zona ' + escHtml(t.zonaId) + '</td>' +
+      '<td>Dasar: ' + formatRp(t.tarifDasar) + '<br>Per Km: ' + formatRp(t.tarifPerKm) + ' | Min: ' + formatRp(t.tarifMinimum) + '<br>+Penumpang: ' + formatRp(t.biayaPenumpangTambahan || 0) + '/org</td>' +
+      '<td>Komisi: <strong>' + t.komisiAplikasiPersen + '%</strong><br>Driver: <strong>' + t.persentaseDriver + '%</strong></td>' +
+      '<td>Target: ' + formatRp(t.targetHarianDriver) + '<br>Bonus: ' + formatRp(t.bonusTarget) + '</td>' +
+      '<td><button class="btn btn-sm btn-outline" onclick="openTariffModal(' + i + ')">Edit</button></td></tr>';
+  }
+  document.getElementById('admin-content').innerHTML =
+    '<div class="card" style="display:flex;justify-content:space-between;align-items:center;"><strong>Pengaturan Tarif, Komisi & Target Insentif Driver</strong>' +
+    '<button class="btn btn-sm btn-primary" onclick="openTariffModal(-1)">+ Tambah Aturan Tarif</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Aturan</th><th>Komponen Tarif</th><th>Komisi</th><th>Target & Bonus</th><th>Aksi</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
+function openTariffModal(idx) {
+  var c = window._admTariffsCache;
+  var t = idx >= 0 ? c.tariffs[idx] : {
+    tarifId: '', serviceId: (c.services[0] ? c.services[0].serviceId : ''), zonaId: 'ALL',
+    tarifDasar: 10000, tarifPerKm: 5000, tarifPerMenit: 400, tarifMinimum: 15000,
+    biayaTambahan: 0, tarifWaktuSibukPersen: 10, komisiAplikasiPersen: 15, targetHarianDriver: 300000, bonusTarget: 50000, biayaPenumpangTambahan: 0
+  };
+  var sOpts = c.services.map(function(s) { return '<option value="' + escHtml(s.serviceId) + '" ' + (s.serviceId === t.serviceId ? 'selected' : '') + '>' + escHtml(s.namaLayanan) + '</option>'; }).join('');
+  var zOpts = '<option value="ALL">Semua Zona (Default)</option>' + c.zones.map(function(z) { return '<option value="' + escHtml(z.zonaId) + '" ' + (z.zonaId === t.zonaId ? 'selected' : '') + '>' + escHtml(z.namaZona) + '</option>'; }).join('');
+
+  openModal(
+    '<h3 style="margin:0 0 10px;">' + (t.tarifId ? 'Edit Tarif ' + escHtml(t.tarifId) : 'Tambah Aturan Tarif') + '</h3>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Layanan</label><select id="tf-srv" class="form-select">' + sOpts + '</select></div>' +
+    '<div class="form-group"><label class="form-label">Zona</label><select id="tf-zn" class="form-select">' + zOpts + '</select></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Tarif Dasar</label><input id="tf-dasar" type="number" class="form-input" value="' + t.tarifDasar + '"></div>' +
+    '<div class="form-group"><label class="form-label">Tarif per Km</label><input id="tf-km" type="number" class="form-input" value="' + t.tarifPerKm + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Tarif per Menit</label><input id="tf-mnt" type="number" class="form-input" value="' + t.tarifPerMenit + '"></div>' +
+    '<div class="form-group"><label class="form-label">Tarif Minimum</label><input id="tf-min" type="number" class="form-input" value="' + t.tarifMinimum + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Biaya Tambahan</label><input id="tf-add" type="number" class="form-input" value="' + t.biayaTambahan + '"></div>' +
+    '<div class="form-group"><label class="form-label">Waktu Sibuk (%)</label><input id="tf-peak" type="number" class="form-input" value="' + t.tarifWaktuSibukPersen + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Komisi Aplikasi (%)</label><input id="tf-kom" type="number" class="form-input" value="' + t.komisiAplikasiPersen + '"></div>' +
+    '<div class="form-group"><label class="form-label">Target Harian Driver</label><input id="tf-tgt" type="number" class="form-input" value="' + t.targetHarianDriver + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Bonus Target Driver</label><input id="tf-bns" type="number" class="form-input" value="' + t.bonusTarget + '"></div>' +
+    '<div class="form-group"><label class="form-label">Tambahan per Penumpang (&gt;1 org)</label><input id="tf-pax" type="number" class="form-input" value="' + (t.biayaPenumpangTambahan || 0) + '"></div></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="saveAdmTariff(\'' + escHtml(t.tarifId) + '\')">Simpan</button></div>'
+  );
+}
+
+function saveAdmTariff(tarifId) {
+  apiCall('adminSaveTariff', {
+    tarifId: tarifId,
+    serviceId: document.getElementById('tf-srv').value,
+    zonaId: document.getElementById('tf-zn').value,
+    tarifDasar: Number(document.getElementById('tf-dasar').value),
+    tarifPerKm: Number(document.getElementById('tf-km').value),
+    tarifPerMenit: Number(document.getElementById('tf-mnt').value),
+    tarifMinimum: Number(document.getElementById('tf-min').value),
+    biayaTambahan: Number(document.getElementById('tf-add').value),
+    tarifWaktuSibukPersen: Number(document.getElementById('tf-peak').value),
+    komisiAplikasiPersen: Number(document.getElementById('tf-kom').value),
+    targetHarianDriver: Number(document.getElementById('tf-tgt').value),
+    bonusTarget: Number(document.getElementById('tf-bns').value),
+    biayaPenumpangTambahan: Number(document.getElementById('tf-pax').value)
+  }).then(function() {
+    closeModal();
+    showToast('Aturan tarif & komisi disimpan!', 'success');
+    loadAdminTab('TARIFFS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- 8. KEUANGAN & EKSPOR ---
+function renderAdmFinance(data) {
+  var qrisHtml = '';
+  var qList = data.qrisPending || [];
+  for (var q = 0; q < qList.length; q++) {
+    var qo = qList[q].order;
+    qrisHtml += '<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">' +
+      '<div><strong>' + escHtml(qo.orderId) + '</strong> &bull; ' + formatRp(qo.totalTarif) +
+      (qo.buktiBayarUrl ? ' <a class="btn btn-sm btn-outline" target="_blank" href="' + escHtml(qo.buktiBayarUrl) + '">Lihat Bukti</a>' : '') + '</div>' +
+      '<div style="display:flex;gap:6px;"><button class="btn btn-sm btn-primary" onclick="doFinAct(\'VERIFY_QRIS\',{orderId:\'' + escHtml(qo.orderId) + '\',approve:true})">Terima</button>' +
+      '<button class="btn btn-sm btn-danger" onclick="doFinAct(\'VERIFY_QRIS\',{orderId:\'' + escHtml(qo.orderId) + '\',approve:false})">Tolak</button></div></div>';
+  }
+
+  var payHtml = '';
+  var pList = data.payouts || [];
+  for (var p = 0; p < pList.length; p++) {
+    var po = pList[p];
+    payHtml += '<tr><td><strong>' + escHtml(po.payoutId) + '</strong><br>' + escHtml(po.driverNama) + '</td>' +
+      '<td><strong>' + formatRp(po.nominal) + '</strong><br>' + escHtml(po.bankAtauEwallet) + ' - ' + escHtml(po.nomorRekening) + '</td>' +
+      '<td><span class="badge ' + (po.status === 'DISETUJUI' ? 'badge-green' : (po.status === 'DITOLAK' ? 'badge-red' : 'badge-amber')) + '">' + escHtml(po.status) + '</span></td>' +
+      '<td>' + (po.status === 'MENUNGGU' ? (
+        '<button class="btn btn-sm btn-primary" onclick="doFinAct(\'PROCESS_PAYOUT\',{payoutId:\'' + escHtml(po.payoutId) + '\',approve:true})">Setujui</button> ' +
+        '<button class="btn btn-sm btn-danger" onclick="doFinAct(\'PROCESS_PAYOUT\',{payoutId:\'' + escHtml(po.payoutId) + '\',approve:false})">Tolak</button>'
+      ) : escHtml(po.catatanAdmin || '-')) + '</td></tr>';
+  }
+
+  var trxRows = '';
+  var tList = data.transactions || [];
+  for (var t = 0; t < tList.length; t++) {
+    var tr = tList[t];
+    trxRows += '<tr><td><strong>' + escHtml(tr.trxId) + '</strong><br>' + escHtml(formatTimeShort(tr.createdAt)) + '</td>' +
+      '<td>' + escHtml(tr.userNama) + '<br><span style="font-size:11px;">' + escHtml(tr.orderId) + '</span></td>' +
+      '<td>' + escHtml(tr.jenisTrx) + '<br><span style="font-size:11px;">' + escHtml(tr.keterangan) + '</span></td>' +
+      '<td><strong>' + (tr.arah === 'DEBIT' ? '-' : '+') + formatRp(tr.nominal) + '</strong></td>' +
+      '<td><span class="badge badge-slate">' + escHtml(tr.statusRekonsiliasi) + '</span> ' +
+      (tr.statusRekonsiliasi !== 'TEREKONSILIASI' ? '<button class="btn btn-sm btn-outline" onclick="doFinAct(\'RECONCILE_TRX\',{trxId:\'' + escHtml(tr.trxId) + '\'})">Rekonsiliasi</button>' : '') + '</td></tr>';
+  }
+
+  document.getElementById('admin-content').innerHTML =
+    '<div class="card" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;">' +
+    '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
+    '<strong>Laporan Periode:</strong><input id="exp-start" type="date" class="form-input" style="max-width:150px;" value="2026-01-01">' +
+    '<input id="exp-end" type="date" class="form-input" style="max-width:150px;" value="2026-12-31">' +
+    '<button class="btn btn-sm btn-primary" onclick="exportFinanceExcel()">Ekspor Excel (CSV)</button>' +
+    '<button class="btn btn-sm btn-outline" onclick="exportFinancePdf()">Ekspor / Cetak PDF</button></div>' +
+    '<button class="btn btn-sm btn-secondary" onclick="openAdjustBalanceModal()">+ Topup / Koreksi Saldo Driver</button></div>' +
+    (qrisHtml ? '<h4 style="margin:8px 0;">Menunggu Verifikasi Bukti QRIS</h4>' + qrisHtml : '') +
+    '<h4 style="margin:10px 0;">Permintaan Pencairan Saldo Driver</h4>' +
+    '<div class="table-wrap" style="margin-bottom:14px;"><table class="data-table"><thead><tr><th>ID & Driver</th><th>Nominal & Rekening</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' + (payHtml || '<tr><td colspan="4">Belum ada pencairan.</td></tr>') + '</tbody></table></div>' +
+    '<h4 style="margin:10px 0;">Daftar Seluruh Transaksi</h4>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Trx</th><th>User / Order</th><th>Jenis</th><th>Nominal</th><th>Rekonsiliasi</th></tr></thead><tbody>' + (trxRows || '<tr><td colspan="5">Belum ada transaksi.</td></tr>') + '</tbody></table></div>';
+}
+
+function doFinAct(actionType, extra) {
+  apiCall('adminFinanceAction', Object.assign({ actionType: actionType }, extra)).then(function() {
+    showToast('Operasi keuangan berhasil!', 'success');
+    loadAdminTab('FINANCE', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openAdjustBalanceModal() {
+  openModal(
+    '<h3 style="margin:0 0 10px;">Topup / Koreksi Saldo Driver</h3>' +
+    '<div class="form-group"><label class="form-label">User ID Driver (USR-...)</label><input id="adj-uid" class="form-input" placeholder="USR-2026..."></div>' +
+    '<div class="form-group"><label class="form-label">Nominal (positif = tambah, negatif = potong)</label><input id="adj-nom" type="number" class="form-input" value="100000"></div>' +
+    '<div class="form-group"><label class="form-label">Keterangan</label><input id="adj-ket" class="form-input" value="Topup saldo kredit driver"></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="doFinAct(\'ADJUST_DRIVER_BALANCE\',{userId:document.getElementById(\'adj-uid\').value,nominal:Number(document.getElementById(\'adj-nom\').value),keterangan:document.getElementById(\'adj-ket\').value});closeModal();">Proses</button></div>'
+  );
+}
+
+function exportFinanceExcel() {
+  apiCall('adminExportFinanceReport', {
+    startDate: document.getElementById('exp-start').value,
+    endDate: document.getElementById('exp-end').value
+  }).then(function(rep) {
+    var csv = '\uFEFFOrderId,Tanggal,StatusOrder,MetodeBayar,StatusBayar,TotalTarif,KomisiAplikasi,PendapatanDriver\n';
+    for (var i = 0; i < rep.rows.length; i++) {
+      var r = rep.rows[i];
+      csv += [r.orderId, r.tanggal, r.statusOrder, r.metodeBayar, r.statusBayar, r.totalTarif, r.komisi, r.pendapatanDriver].join(',') + '\n';
+    }
+    var blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'Laporan_Keuangan_PIGI_HALTIM.csv';
+    a.click();
+    showToast('File Excel CSV diunduh!', 'success');
+  });
+}
+
+function exportFinancePdf() {
+  apiCall('adminExportFinanceReport', {
+    startDate: document.getElementById('exp-start').value,
+    endDate: document.getElementById('exp-end').value
+  }).then(function(rep) {
+    var rows = rep.rows.map(function(r) {
+      return '<tr><td>' + escHtml(r.orderId) + '</td><td>' + escHtml(r.tanggal) + '</td><td>' + escHtml(r.statusOrder) + '</td><td>' + formatRp(r.totalTarif) + '</td><td>' + formatRp(r.komisi) + '</td><td>' + formatRp(r.pendapatanDriver) + '</td></tr>';
+    }).join('');
+    openModal(
+      '<h3>Laporan Keuangan PIGI HALTIM</h3><p>Periode: ' + escHtml(rep.periode) + '</p>' +
+      '<div class="card">Total Tarif: <strong>' + formatRp(rep.summary.totalTarif) + '</strong> | Komisi: <strong>' + formatRp(rep.summary.totalKomisi) + '</strong> | Driver: <strong>' + formatRp(rep.summary.totalDriver) + '</strong></div>' +
+      '<div class="table-wrap"><table class="data-table"><thead><tr><th>Order</th><th>Tgl</th><th>Status</th><th>Tarif</th><th>Komisi</th><th>Driver</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<div class="no-print" style="display:flex;gap:8px;margin-top:12px;"><button class="btn btn-primary" style="flex:1;" onclick="window.print()">Cetak / Simpan PDF</button><button class="btn btn-secondary" onclick="closeModal()">Tutup</button></div>'
+    );
+  });
+}
+
+// --- 9. CUSTOMER SERVICE & PENGADUAN ---
+function renderAdmComplaints(list) {
+  window._admCmpCache = list || [];
+  var rows = '';
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    rows += '<tr><td><strong>' + escHtml(c.complaintId) + '</strong><br>' + escHtml(c.pelaporRole) + ' (' + escHtml(c.pelaporId) + ')</td>' +
+      '<td><strong>' + escHtml(c.judul) + '</strong> (' + escHtml(c.kategori) + ')<br><span style="font-size:11.5px;">' + escHtml(c.deskripsi) + '</span>' +
+      (c.buktiUrl ? '<br><a target="_blank" href="' + escHtml(c.buktiUrl) + '">Lihat Bukti</a>' : '') + '</td>' +
+      '<td><span class="badge ' + (c.status === 'SELESAI' ? 'badge-green' : 'badge-amber') + '">' + escHtml(c.status) + '</span><br><span style="font-size:11px;">Eskalasi: ' + escHtml(c.eskalasiKe) + '</span></td>' +
+      '<td><button class="btn btn-sm btn-outline" onclick="openHandleComplaintModal(' + i + ')">Tangani</button></td></tr>';
+  }
+  document.getElementById('admin-content').innerHTML =
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>ID & Pelapor</th><th>Detail Pengaduan</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="4">Belum ada pengaduan.</td></tr>') + '</tbody></table></div>';
+}
+
+function openHandleComplaintModal(idx) {
+  var c = window._admCmpCache[idx];
+  openModal(
+    '<h3 style="margin:0 0 8px;">Tangani Pengaduan ' + escHtml(c.complaintId) + '</h3>' +
+    '<div class="card" style="font-size:12px;"><strong>' + escHtml(c.judul) + '</strong><br>' + escHtml(c.deskripsi) + '</div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Status</label><select id="hc-st" class="form-select"><option value="DIPROSES">DIPROSES</option><option value="ESKALASI">ESKALASI</option><option value="SELESAI">SELESAI</option></select></div>' +
+    '<div class="form-group"><label class="form-label">Eskalasi Ke</label><select id="hc-esk" class="form-select"><option value="-">-</option><option value="SUPERVISOR">SUPERVISOR</option><option value="ADMIN_OPERASIONAL">ADMIN_OPERASIONAL</option><option value="ADMIN_KEUANGAN">ADMIN_KEUANGAN</option></select></div></div>' +
+    '<div class="form-group"><label class="form-label">Balasan Resmi</label><textarea id="hc-balas" class="form-textarea" rows="3">' + escHtml(c.balasan) + '</textarea></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="submitHandleComplaint(\'' + escHtml(c.complaintId) + '\')">Simpan Penanganan</button></div>'
+  );
+}
+
+function submitHandleComplaint(cmpId) {
+  apiCall('adminHandleComplaint', {
+    complaintId: cmpId,
+    status: document.getElementById('hc-st').value,
+    eskalasiKe: document.getElementById('hc-esk').value,
+    balasan: document.getElementById('hc-balas').value
+  }).then(function() {
+    closeModal();
+    showToast('Pengaduan diperbarui!', 'success');
+    loadAdminTab('COMPLAINTS', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- 10. SISTEM, RBAC, PROMO, BACKUP & AUDIT ---
+function renderAdmSystem(admins, promos, sysData) {
+  var admRows = admins.map(function(a) {
+    return '<tr><td><strong>' + escHtml(a.namaLengkap) + '</strong> (' + escHtml(a.nomorHP) + ')</td>' +
+      '<td><span class="badge badge-green">' + escHtml(a.adminSubRole) + '</span></td>' +
+      '<td><span class="badge ' + (a.statusAkun === 'AKTIF' ? 'badge-green' : 'badge-red') + '">' + escHtml(a.statusAkun) + '</span></td></tr>';
+  }).join('');
+
+  var prmRows = promos.map(function(p) {
+    return '<tr><td><strong>' + escHtml(p.tipe) + '</strong>: ' + escHtml(p.judul) + '</td><td>' + escHtml(p.kodeVoucher || '-') + ' (' + p.diskonPersen + '%)</td><td>' + escHtml(p.statusAktif) + '</td></tr>';
+  }).join('');
+
+  var logRows = (sysData.auditLogs || []).slice(0, 25).map(function(l) {
+    return '<tr><td>' + escHtml(formatTimeShort(l.createdAt)) + '</td><td>' + escHtml(l.actorRole) + '</td><td>' + escHtml(l.modul) + ' / ' + escHtml(l.aksi) + '</td><td>' + escHtml(l.detail) + '</td></tr>';
+  }).join('');
+
+  var s = sysData.settings || {};
+  document.getElementById('admin-content').innerHTML =
+    '<div class="charts-grid">' +
+    '<div class="card"><h4>Pengaturan Umum, Notifikasi & Keamanan <span class="badge badge-green">Versi ' + escHtml(s.APP_VERSION || '1.0.1') + '</span></h4>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Nama Aplikasi</label><input id="sys-name" class="form-input" value="' + escHtml(s.APP_NAME || 'PIGI HALTIM') + '"></div>' +
+    '<div class="form-group"><label class="form-label">Teks Copyright Login</label><input id="sys-copy" class="form-input" value="' + escHtml(s.COPYRIGHT_TEXT || 'Copyright © 2026') + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Telp Darurat</label><input id="sys-em" class="form-input" value="' + escHtml(s.EMERGENCY_PHONE || '110') + '"></div>' +
+    '<div class="form-group"><label class="form-label">WA Bantuan / Kontak (Login & CS)</label><input id="sys-wa" class="form-input" placeholder="081270202911" value="' + escHtml(s.CS_WHATSAPP || '081270202911') + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Batas Offer Driver (dtk)</label><input id="sys-to" type="number" class="form-input" value="' + escHtml(s.DRIVER_OFFER_TIMEOUT_SEC || '45') + '"></div>' +
+    '<div class="form-group"><label class="form-label">Payment Gateway Aktif</label><select id="sys-pg" class="form-select"><option value="TIDAK" ' + (s.PAYMENT_GATEWAY_ENABLED === 'TIDAK' ? 'selected' : '') + '>TIDAK</option><option value="YA" ' + (s.PAYMENT_GATEWAY_ENABLED === 'YA' ? 'selected' : '') + '>YA</option></select></div></div>' +
+    '<div class="form-group"><label class="form-label">Unggah Gambar QRIS Statis Resmi</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'QRIS\',\'sys-qris\',null,false)"><input id="sys-qris" class="form-input" style="margin-top:4px;" value="' + escHtml(s.QRIS_STATIC_URL || '') + '"></div>' +
+    '<div class="form-group"><label class="form-label">API Token WhatsApp Gateway (Tersimpan aman di Script Properties)</label><input id="sec-wa-tok" type="password" class="form-input" placeholder="' + (sysData.secretsConfigured.waGateway ? 'Sudah dikonfigurasi (isi untuk ganti)' : 'Kosong (opsional)') + '"></div>' +
+    '<button class="btn btn-primary btn-block" onclick="saveAdmSystemSettings()">Simpan Pengaturan Sistem</button></div>' +
+    '<div class="card"><h4>Backup Database, Pengumuman & Promo</h4>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
+    '<button class="btn btn-sm btn-primary" onclick="runAdmBackup()">Backup Spreadsheet ke Drive</button>' +
+    '<a class="btn btn-sm btn-outline" target="_blank" href="' + escHtml(sysData.spreadsheetUrl) + '">Buka Google Sheets</a></div>' +
+    '<hr style="border:none;border-top:1px solid var(--slate-200);margin:10px 0;">' +
+    '<strong>Kirim Pengumuman / Notifikasi Massal</strong>' +
+    '<div class="form-grid-2" style="margin-top:6px;"><select id="bc-role" class="form-select"><option value="ALL">Semua Pengguna</option><option value="DRIVER">Semua Driver</option><option value="PENUMPANG">Semua Penumpang</option></select>' +
+    '<input id="bc-jdl" class="form-input" placeholder="Judul pengumuman"></div>' +
+    '<input id="bc-msg" class="form-input" style="margin:6px 0;" placeholder="Isi pengumuman...">' +
+    '<button class="btn btn-sm btn-outline" onclick="sendAdmBroadcast()">Kirim Pengumuman</button>' +
+    '<hr style="border:none;border-top:1px solid var(--slate-200);margin:12px 0;">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;"><strong>Banner & Voucher Promo</strong>' +
+    '<button class="btn btn-sm btn-primary" onclick="openAddPromoModal()">+ Tambah Promo</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><tbody>' + prmRows + '</tbody></table></div></div></div>' +
+    '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><strong>Manajemen Akun Admin & Role RBAC</strong>' +
+    '<button class="btn btn-sm btn-primary" onclick="openAddAdminModal()">+ Tambah Admin</button></div>' +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Nama & HP</th><th>Role Hak Akses</th><th>Status</th></tr></thead><tbody>' + admRows + '</tbody></table></div></div>' +
+    '<div class="card"><strong>Audit Log Aktivitas Admin & Sistem</strong>' +
+    '<div class="table-wrap" style="margin-top:8px;"><table class="data-table"><thead><tr><th>Waktu</th><th>Role</th><th>Modul / Aksi</th><th>Detail</th></tr></thead><tbody>' + logRows + '</tbody></table></div></div>';
+}
+
+function saveAdmSystemSettings() {
+  var newWa = document.getElementById('sys-wa').value;
+  var newCopy = document.getElementById('sys-copy').value;
+  apiCall('adminSaveSettings', {
+    settings: {
+      APP_NAME: document.getElementById('sys-name').value,
+      COPYRIGHT_TEXT: newCopy,
+      EMERGENCY_PHONE: document.getElementById('sys-em').value,
+      CS_WHATSAPP: newWa,
+      DRIVER_OFFER_TIMEOUT_SEC: document.getElementById('sys-to').value,
+      PAYMENT_GATEWAY_ENABLED: document.getElementById('sys-pg').value,
+      QRIS_STATIC_URL: document.getElementById('sys-qris').value
+    },
+    secrets: {
+      waGatewayToken: document.getElementById('sec-wa-tok').value
+    }
+  }).then(function() {
+    if (AppState.bootstrap) {
+      AppState.bootstrap.csWhatsapp = newWa;
+      AppState.bootstrap.csWhatsappIntl = toWaIntlClient(newWa);
+      AppState.bootstrap.copyrightText = newCopy;
+    }
+    showToast('Pengaturan sistem tersimpan!', 'success');
+    loadAdminTab('SYSTEM', true);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function runAdmBackup() {
+  showToast('Membuat salinan backup ke Google Drive...', '');
+  apiCall('adminBackupDatabase', {}).then(function(res) {
+    showToast('Backup berhasil: ' + res.fileName, 'success');
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function sendAdmBroadcast() {
+  apiCall('adminBroadcastNotification', {
+    targetRole: document.getElementById('bc-role').value,
+    judul: document.getElementById('bc-jdl').value,
+    pesan: document.getElementById('bc-msg').value
+  }).then(function() { showToast('Pengumuman berhasil dikirim!', 'success'); }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openAddAdminModal() {
+  openModal(
+    '<h3 style="margin:0 0 10px;">Tambah Akun Admin & Role</h3>' +
+    '<div class="form-group"><label class="form-label">Nama Lengkap</label><input id="na-nama" class="form-input"></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Nomor HP</label><input id="na-hp" class="form-input"></div>' +
+    '<div class="form-group"><label class="form-label">PIN Login</label><input id="na-pin" class="form-input" value="123456"></div></div>' +
+    '<div class="form-group"><label class="form-label">Role Admin</label><select id="na-role" class="form-select">' +
+    '<option>SUPER_ADMIN</option><option>ADMIN_OPERASIONAL</option><option>ADMIN_DRIVER</option>' +
+    '<option>ADMIN_CS</option><option>ADMIN_KEUANGAN</option><option>ADMIN_MONITORING</option><option>SUPERVISOR</option></select></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="apiCall(\'adminSaveAdminAccount\',{namaLengkap:document.getElementById(\'na-nama\').value,nomorHP:document.getElementById(\'na-hp\').value,pin:document.getElementById(\'na-pin\').value,adminSubRole:document.getElementById(\'na-role\').value,statusAkun:\'AKTIF\'}).then(function(){closeModal();loadAdminTab(\'SYSTEM\',true);showToast(\'Admin ditambahkan!\',\'success\');}).catch(function(e){showToast(e.message,\'error\');})">Simpan</button></div>'
+  );
+}
+
+function openAddPromoModal() {
+  openModal(
+    '<h3 style="margin:0 0 10px;">Tambah Promo / Banner</h3>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Tipe</label><select id="np-tipe" class="form-select"><option value="VOUCHER">VOUCHER</option><option value="BANNER">BANNER</option></select></div>' +
+    '<div class="form-group"><label class="form-label">Kode Voucher</label><input id="np-kode" class="form-input" placeholder="HALTIM20"></div></div>' +
+    '<div class="form-group"><label class="form-label">Judul</label><input id="np-jdl" class="form-input"></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Diskon (%)</label><input id="np-pct" type="number" class="form-input" value="15"></div>' +
+    '<div class="form-group"><label class="form-label">Maks Diskon (Rp)</label><input id="np-max" type="number" class="form-input" value="10000"></div></div>' +
+    '<div class="form-group"><label class="form-label">Konten / Keterangan</label><input id="np-kon" class="form-input"></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="apiCall(\'adminSavePromo\',{tipe:document.getElementById(\'np-tipe\').value,kodeVoucher:document.getElementById(\'np-kode\').value,judul:document.getElementById(\'np-jdl\').value,diskonPersen:Number(document.getElementById(\'np-pct\').value),diskonMax:Number(document.getElementById(\'np-max\').value),konten:document.getElementById(\'np-kon\').value,statusAktif:\'AKTIF\'}).then(function(){closeModal();loadAdminTab(\'SYSTEM\',true);showToast(\'Promo disimpan!\',\'success\');}).catch(function(e){showToast(e.message,\'error\');})">Simpan</button></div>'
+  );
+}
+</script>

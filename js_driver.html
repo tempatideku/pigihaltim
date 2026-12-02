@@ -1,0 +1,532 @@
+<script>
+/**
+ * ============================================================================
+ * PIGI HALTIM - js_driver.html
+ * Mode Driver Lengkap: Dashboard Status Pendaftaran & Cek Fisik, Toggle
+ * Online/Offline, GPS & Peta Area Operasional, Offer Order dengan Countdown,
+ * Navigasi, Tahap Perjalanan, Chat/Telp, Pendapatan & Pencairan Saldo,
+ * Rating Penumpang, Pengaduan, dan Pengaturan Profil/Kendaraan.
+ * ============================================================================
+ */
+
+var DrvState = {
+  dashboard: null,
+  offers: [],
+  offerCountdownTimer: null,
+  map: null,
+  markers: { driver: null, pickup: null, tujuan: null, routeLine: null }
+};
+
+function initDriverMode() {
+  renderDriverShell();
+  refreshDriverDashboard();
+  AppState.pollTimer = setInterval(function() {
+    if (AppState.user && AppState.user.role === 'DRIVER') {
+      pollDriverUpdates();
+    }
+  }, 6000);
+}
+
+function renderDriverShell() {
+  var mv = document.getElementById('main-viewport');
+  mv.innerHTML =
+    '<div class="mobile-stage"><div class="mobile-shell">' +
+    '<div class="map-workspace">' +
+    '<div id="drv-map" class="map-canvas"></div>' +
+    '<div class="map-top-bar">' +
+    '<button class="btn-icon" onclick="openDriverDrawer()">' + svgIcon('menu', 19) + '</button>' +
+    '<div class="zone-chip" id="drv-zone-chip"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span>Memuat Driver...</span></div>' +
+    '<div style="display:flex;gap:6px;">' +
+    '<button class="btn-icon" title="Update GPS" onclick="detectDriverGps(true)">' + svgIcon('gps', 18) + '</button>' +
+    '<button class="btn-icon" title="Notifikasi" onclick="openNotificationsSubpage()">' + svgIcon('bell', 18) + '</button>' +
+    '</div></div>' +
+    '<div id="drv-bottom-sheet" class="bottom-sheet"></div>' +
+    '</div>' +
+    '<div id="drv-drawer" class="drawer-backdrop hidden" onclick="if(event.target===this)closeDriverDrawer()"></div>' +
+    '<div id="drv-subpage" class="subpage-wrap hidden"></div>' +
+    '</div></div>';
+
+  initDriverMap();
+}
+
+function initDriverMap() {
+  if (DrvState.map) { try { DrvState.map.remove(); } catch (e) {} }
+  var lat = (AppState.driverProfile && AppState.driverProfile.latTerakhir) ? AppState.driverProfile.latTerakhir : 0.7069;
+  var lng = (AppState.driverProfile && AppState.driverProfile.lngTerakhir) ? AppState.driverProfile.lngTerakhir : 128.2886;
+  var map = L.map('drv-map', { zoomControl: false }).setView([lat, lng], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+  DrvState.map = map;
+
+  var zones = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
+  for (var i = 0; i < zones.length; i++) {
+    var z = zones[i];
+    if (z.polygon && z.polygon.length >= 3) {
+      L.polygon(z.polygon, { color: '#16A34A', weight: 1.5, fillColor: '#16A34A', fillOpacity: 0.07 }).addTo(map).bindTooltip(z.namaZona);
+    }
+  }
+}
+
+function refreshDriverDashboard() {
+  apiCall('getDriverDashboard', {}).then(function(dash) {
+    DrvState.dashboard = dash;
+    AppState.user = dash.user;
+    AppState.driverProfile = dash.profile;
+    renderDriverBottomSheet();
+    refreshDriverMapLayers();
+    pollDriverUpdates();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function detectDriverGps(toastFeedback) {
+  if (!navigator.geolocation) return;
+  navigator.geolocation.getCurrentPosition(function(pos) {
+    apiCall('updateDriverLocation', { lat: pos.coords.latitude, lng: pos.coords.longitude }).then(function(res) {
+      if (AppState.driverProfile) {
+        AppState.driverProfile.latTerakhir = res.lat;
+        AppState.driverProfile.lngTerakhir = res.lng;
+      }
+      if (DrvState.map) DrvState.map.setView([res.lat, res.lng], 14);
+      refreshDriverMapLayers();
+      if (toastFeedback) showToast('Lokasi GPS driver diperbarui.', 'success');
+    }).catch(function() {});
+  }, function() {
+    if (toastFeedback) showToast('GPS tidak diizinkan browser. Posisi menggunakan lokasi terakhir.', 'warn');
+  }, { enableHighAccuracy: true, timeout: 6000 });
+}
+
+function refreshDriverMapLayers() {
+  var map = DrvState.map;
+  var p = AppState.driverProfile;
+  if (!map || !p) return;
+
+  if (DrvState.markers.driver) map.removeLayer(DrvState.markers.driver);
+  if (DrvState.markers.pickup) map.removeLayer(DrvState.markers.pickup);
+  if (DrvState.markers.tujuan) map.removeLayer(DrvState.markers.tujuan);
+  if (DrvState.markers.routeLine) map.removeLayer(DrvState.markers.routeLine);
+
+  var drvIcon = L.divIcon({
+    html: '<div style="background:#16A34A;color:#fff;width:32px;height:32px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">' + svgIcon('car', 16) + '</div>',
+    className: '', iconSize: [32, 32], iconAnchor: [16, 16]
+  });
+  DrvState.markers.driver = L.marker([p.latTerakhir || 0.7069, p.lngTerakhir || 128.2886], { icon: drvIcon }).addTo(map);
+
+  var active = DrvState.dashboard && DrvState.dashboard.activeOrder;
+  if (active && active.order) {
+    var o = active.order;
+    DrvState.markers.pickup = L.marker([o.pickupLat, o.pickupLng]).addTo(map).bindPopup('Jemput: ' + escHtml(o.pickupAlamat));
+    DrvState.markers.tujuan = L.marker([o.tujuanLat, o.tujuanLng]).addTo(map).bindPopup('Tujuan: ' + escHtml(o.tujuanAlamat));
+    DrvState.markers.routeLine = L.polyline([[o.pickupLat, o.pickupLng], [o.tujuanLat, o.tujuanLng]], { color: '#16A34A', weight: 4 }).addTo(map);
+  }
+
+  var chip = document.getElementById('drv-zone-chip');
+  if (chip && DrvState.dashboard) {
+    var zName = (DrvState.dashboard.currentZone && DrvState.dashboard.currentZone.zone) ? DrvState.dashboard.currentZone.zone.namaZona : 'Halmahera Timur';
+    chip.innerHTML = '<img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span class="zone-dot" style="background:' + (p.statusOnline === 'ONLINE' ? '#16A34A' : '#94A3B8') + ';"></span><span>' + escHtml(p.statusOnline) + ' &bull; ' + escHtml(zName) + '</span>';
+  }
+}
+
+function pollDriverUpdates() {
+  var p = AppState.driverProfile;
+  if (!p || p.statusPendaftaran !== 'DISETUJUI') return;
+
+  apiCall('getDriverDashboard', {}).then(function(dash) {
+    DrvState.dashboard = dash;
+    AppState.user = dash.user;
+    AppState.driverProfile = dash.profile;
+
+    if (dash.activeOrder) {
+      DrvState.offers = [];
+      renderDriverBottomSheet();
+      refreshDriverMapLayers();
+    } else if (dash.profile.statusOnline === 'ONLINE') {
+      apiCall('pollDriverIncomingOrders', {}).then(function(offers) {
+        if (offers && offers.length > 0 && DrvState.offers.length === 0) {
+          showToast('Pesanan baru masuk!', 'success');
+        }
+        DrvState.offers = offers || [];
+        renderDriverBottomSheet();
+      }).catch(function() {});
+    } else {
+      DrvState.offers = [];
+      renderDriverBottomSheet();
+    }
+  }).catch(function() {});
+}
+
+function renderDriverBottomSheet() {
+  var sheet = document.getElementById('drv-bottom-sheet');
+  var dash = DrvState.dashboard;
+  if (!sheet || !dash) return;
+  var p = dash.profile;
+  var u = dash.user;
+
+  // 1. Jika pendaftaran driver belum DISETUJUI -> Dashboard Status Pendaftaran
+  if (p.statusPendaftaran !== 'DISETUJUI') {
+    var badgeClass = p.statusPendaftaran === 'DITOLAK' ? 'badge-red' : 'badge-amber';
+    var resubmitHtml = '';
+    if (p.statusPendaftaran === 'PERLU_PERBAIKAN_DOKUMEN' || p.statusPendaftaran === 'PERLU_CEK_ULANG') {
+      resubmitHtml =
+        '<div class="card" style="background:var(--amber-50);border-color:#FCD34D;margin-top:8px;">' +
+        '<strong>Unggah Ulang Berkas Perbaikan</strong>' +
+        '<div class="form-group" style="margin-top:6px;"><label class="form-label">Foto KTP Baru</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_KTP\',\'fix-ktp\',null,false)"><input type="hidden" id="fix-ktp"></div>' +
+        '<div class="form-group"><label class="form-label">Foto SIM Baru</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_SIM\',\'fix-sim\',null,false)"><input type="hidden" id="fix-sim"></div>' +
+        '<div class="form-group"><label class="form-label">Foto STNK Baru</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_STNK\',\'fix-stnk\',null,false)"><input type="hidden" id="fix-stnk"></div>' +
+        '<div class="form-group"><label class="form-label">Foto Kendaraan Baru</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'DRV_VEH\',\'fix-veh\',null,false)"><input type="hidden" id="fix-veh"></div>' +
+        '<button class="btn btn-primary btn-block btn-sm" onclick="submitDriverDocFix()">Kirim Perbaikan Berkas</button></div>';
+    }
+
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+      '<strong>Status Pendaftaran Driver</strong>' +
+      '<span class="badge ' + badgeClass + '">' + escHtml(p.statusPendaftaran) + '</span></div>' +
+      '<div class="card" style="font-size:12.5px;">' +
+      '<div><strong>ID Driver:</strong> ' + escHtml(p.driverId) + '</div>' +
+      '<div><strong>Kendaraan:</strong> ' + escHtml(p.merekTipe) + ' (' + escHtml(p.nomorPolisi) + ')</div>' +
+      '<div><strong>Hasil Cek Fisik:</strong> ' + escHtml(p.hasilCekFisik || 'BELUM_DIPERIKSA') + '</div>' +
+      (p.jadwalCekFisik ? '<div><strong>Jadwal Cek Fisik:</strong> ' + escHtml(p.jadwalCekFisik) + ' @ ' + escHtml(p.lokasiCekFisik) + '</div>' : '') +
+      '<div style="margin-top:6px;padding:8px;background:var(--slate-50);border-radius:8px;"><strong>Catatan Admin:</strong> ' + escHtml(p.catatanAdmin || '-') + '</div>' +
+      '</div>' + resubmitHtml +
+      '<button class="btn btn-outline btn-block btn-sm" onclick="refreshDriverDashboard()">' + svgIcon('refresh', 14) + ' Cek Pembaruan Status</button>';
+    return;
+  }
+
+  // 2. Jika ada Active Order
+  if (dash.activeOrder && dash.activeOrder.order) {
+    var det = dash.activeOrder;
+    var o = det.order;
+    var pax = det.passenger;
+
+    var nextBtnHtml = '';
+    if (o.statusOrder === 'DITERIMA') {
+      nextBtnHtml = '<button class="btn btn-primary btn-block" onclick="advanceDriverTrip(\'' + escHtml(o.orderId) + '\',\'MENUJU_PENJEMPUTAN\')">Menuju Lokasi Penjemputan</button>';
+    } else if (o.statusOrder === 'MENUJU_PENJEMPUTAN') {
+      nextBtnHtml = '<button class="btn btn-primary btn-block" onclick="advanceDriverTrip(\'' + escHtml(o.orderId) + '\',\'TIBA\')">Konfirmasi Sudah Tiba di Titik Jemput</button>';
+    } else if (o.statusOrder === 'TIBA') {
+      nextBtnHtml = '<button class="btn btn-primary btn-block" onclick="advanceDriverTrip(\'' + escHtml(o.orderId) + '\',\'BERLANGSUNG\')">Penumpang Dijemput & Mulai Perjalanan</button>';
+    } else if (o.statusOrder === 'BERLANGSUNG') {
+      nextBtnHtml = '<button class="btn btn-primary btn-block" onclick="advanceDriverTrip(\'' + escHtml(o.orderId) + '\',\'SELESAI\')">Selesaikan Perjalanan</button>';
+    }
+
+    var navTargetLat = (o.statusOrder === 'BERLANGSUNG') ? o.tujuanLat : o.pickupLat;
+    var navTargetLng = (o.statusOrder === 'BERLANGSUNG') ? o.tujuanLng : o.pickupLng;
+
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+      '<span class="badge badge-green">' + escHtml(o.statusOrder) + '</span>' +
+      '<strong>' + escHtml(o.orderId) + ' &bull; Bersih ' + formatRp(o.pendapatanDriver) + '</strong></div>' +
+      '<div class="card" style="font-size:12.5px;margin-bottom:8px;">' +
+      '<div><strong>Penumpang:</strong> ' + escHtml(pax ? pax.namaLengkap : '-') + ' (' + o.jumlahDewasa + ' orang dewasa)</div>' +
+      '<div><strong>Jemput:</strong> ' + escHtml(o.pickupAlamat) + '</div>' +
+      '<div><strong>Tujuan:</strong> ' + escHtml(o.tujuanAlamat) + '</div>' +
+      '<div><strong>Bayar:</strong> ' + escHtml(o.metodeBayar) + ' (' + formatRp(o.totalTarif) + ') &bull; Status: ' + escHtml(o.statusBayar) + '</div></div>' +
+      '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px;">' +
+      '<a class="btn btn-sm btn-outline" target="_blank" href="https://www.google.com/maps/dir/?api=1&destination=' + navTargetLat + ',' + navTargetLng + '">Navigasi</a>' +
+      '<button class="btn btn-sm btn-outline" onclick="openOrderChatModal(\'' + escHtml(o.orderId) + '\')">' + svgIcon('chat', 14) + ' Chat</button>' +
+      (pax ? '<a class="btn btn-sm btn-outline" href="tel:' + escHtml(pax.nomorHP) + '">' + svgIcon('phone', 14) + ' Telp</a>' : '') +
+      '</div>' +
+      nextBtnHtml +
+      (o.statusOrder !== 'BERLANGSUNG' ? '<button class="btn btn-danger btn-sm btn-block" style="margin-top:8px;" onclick="driverCancelTripPrompt(\'' + escHtml(o.orderId) + '\')">Batalkan Perjalanan</button>' : '');
+    return;
+  }
+
+  // 3. Jika ada Offer Pesanan Baru
+  if (DrvState.offers && DrvState.offers.length > 0) {
+    var ofr = DrvState.offers[0];
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+      '<span class="badge badge-green">PESANAN BARU MASUK!</span>' +
+      '<span class="badge badge-amber">Batas respons: ' + ofr.remainingSec + ' dtk</span></div>' +
+      '<div class="card" style="background:var(--green-50);border-color:var(--green-600);">' +
+      '<div style="font-weight:800;font-size:15px;margin-bottom:6px;">Estimasi Pendapatan: ' + formatRp(ofr.pendapatanDriver) + '</div>' +
+      '<div style="font-size:12.5px;"><strong>Kategori:</strong> ' + escHtml(ofr.kategoriKendaraan) + ' &bull; <strong>' + ofr.jumlahDewasa + ' Dewasa</strong></div>' +
+      '<div style="font-size:12.5px;"><strong>Jemput (' + ofr.jarakKeJemputKm + ' km):</strong> ' + escHtml(ofr.pickupAlamat) + '</div>' +
+      '<div style="font-size:12.5px;"><strong>Tujuan (' + ofr.jarakKm + ' km / ' + ofr.durasiMenit + ' mnt):</strong> ' + escHtml(ofr.tujuanAlamat) + '</div>' +
+      '<div style="font-size:12px;color:var(--slate-700);margin-top:4px;">Pembayaran: ' + escHtml(ofr.metodeBayar) + ' (' + formatRp(ofr.totalTarif) + ')</div></div>' +
+      '<div style="display:flex;gap:8px;">' +
+      '<button class="btn btn-danger" style="flex:1;" onclick="respondDriverOffer(\'' + escHtml(ofr.orderId) + '\',false)">Tolak</button>' +
+      '<button class="btn btn-primary" style="flex:2;" onclick="respondDriverOffer(\'' + escHtml(ofr.orderId) + '\',true)">Terima Pesanan</button></div>';
+    return;
+  }
+
+  // 4. Dashboard Idle Online/Offline Driver
+  var isOnline = p.statusOnline === 'ONLINE';
+  var zInfo = (dash.currentZone && dash.currentZone.zone) ? dash.currentZone.zone.namaZona : 'Halmahera Timur';
+  sheet.innerHTML =
+    '<div class="sheet-handle"></div>' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
+    '<div><div style="font-weight:800;font-size:15px;">' + escHtml(u.namaLengkap) + '</div>' +
+    '<div style="font-size:12px;color:var(--slate-500);">' + escHtml(p.merekTipe) + ' &bull; ' + escHtml(p.nomorPolisi) + ' (Maks ' + p.kapasitasDewasa + ' org)</div></div>' +
+    '<span class="badge ' + (isOnline ? 'badge-green' : 'badge-slate') + '">' + escHtml(p.statusOnline) + '</span></div>' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">' +
+    '<div class="card" style="margin:0;padding:10px;"><div style="font-size:11px;color:var(--slate-500);">Saldo Kredit Driver</div><strong style="font-size:15px;color:var(--green-700);">' + formatRp(u.saldoDompet) + '</strong></div>' +
+    '<div class="card" style="margin:0;padding:10px;"><div style="font-size:11px;color:var(--slate-500);">Area & Rating</div><strong style="font-size:13px;">' + escHtml(zInfo) + ' &bull; ' + p.ratingRata + ' ★</strong></div></div>' +
+    '<button class="btn ' + (isOnline ? 'btn-danger' : 'btn-primary') + ' btn-block" onclick="toggleDriverStatus(' + (!isOnline) + ')">' +
+    (isOnline ? 'Matikan Status (Go Offline)' : 'Aktifkan Status (Go Online)') + '</button>';
+}
+
+function submitDriverDocFix() {
+  apiCall('resubmitDriverDocuments', {
+    fotoKtpUrl: document.getElementById('fix-ktp').value,
+    fotoSimUrl: document.getElementById('fix-sim').value,
+    fotoStnkUrl: document.getElementById('fix-stnk').value,
+    fotoKendaraanUrl: document.getElementById('fix-veh').value
+  }).then(function() {
+    showToast('Dokumen perbaikan berhasil dikirim ke Admin!', 'success');
+    refreshDriverDashboard();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function toggleDriverStatus(online) {
+  apiCall('toggleDriverOnline', { online: online, lat: AppState.driverProfile.latTerakhir, lng: AppState.driverProfile.lngTerakhir }).then(function(p) {
+    AppState.driverProfile = p;
+    showToast('Status driver sekarang: ' + p.statusOnline, 'success');
+    refreshDriverDashboard();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function respondDriverOffer(orderId, accept) {
+  apiCall('respondOrderOffer', { orderId: orderId, accept: accept }).then(function() {
+    DrvState.offers = [];
+    showToast(accept ? 'Pesanan diterima! Menuju penjemputan.' : 'Pesanan ditolak.', accept ? 'success' : 'warn');
+    refreshDriverDashboard();
+  }).catch(function(e) {
+    DrvState.offers = [];
+    showToast(e.message, 'error');
+    refreshDriverDashboard();
+  });
+}
+
+function advanceDriverTrip(orderId, nextStatus) {
+  apiCall('advanceDriverOrderStatus', { orderId: orderId, nextStatus: nextStatus }).then(function(det) {
+    showToast('Status diperbarui: ' + nextStatus, 'success');
+    if (nextStatus === 'SELESAI') {
+      openRatePassengerModal(det.order.orderId);
+    }
+    refreshDriverDashboard();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openRatePassengerModal(orderId) {
+  openModal(
+    '<h3 style="margin:0 0 8px;">Beri Penilaian Penumpang</h3>' +
+    '<div class="form-group"><label class="form-label">Rating Penumpang (1-5)</label>' +
+    '<select id="drv-rate-pax-val" class="form-select"><option value="5">5 - Sangat Baik</option><option value="4">4 - Baik</option><option value="3">3 - Cukup</option><option value="2">2 - Kurang</option><option value="1">1 - Bermasalah</option></select></div>' +
+    '<div class="form-group"><label class="form-label">Catatan Penumpang</label><textarea id="drv-rate-pax-note" class="form-textarea" rows="2"></textarea></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Lewati</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="submitRatePassenger(\'' + escHtml(orderId) + '\')">Simpan</button></div>'
+  );
+}
+
+function submitRatePassenger(orderId) {
+  apiCall('ratePassengerByDriver', {
+    orderId: orderId,
+    rating: Number(document.getElementById('drv-rate-pax-val').value),
+    ulasan: document.getElementById('drv-rate-pax-note').value
+  }).then(function() {
+    closeModal();
+    showToast('Penilaian penumpang tersimpan.', 'success');
+  });
+}
+
+function driverCancelTripPrompt(orderId) {
+  openModal(
+    '<h3 style="margin:0 0 8px;">Batalkan Perjalanan</h3>' +
+    '<div class="form-group"><label class="form-label">Alasan Pembatalan</label>' +
+    '<input id="drv-cancel-reason" class="form-input" placeholder="Contoh: Kendaraan mogok / penumpang tidak merespons"></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Kembali</button>' +
+    '<button class="btn btn-danger" style="flex:1;" onclick="apiCall(\'cancelOrder\',{orderId:\'' + escHtml(orderId) + '\',alasan:document.getElementById(\'drv-cancel-reason\').value}).then(function(){closeModal();refreshDriverDashboard();}).catch(function(e){showToast(e.message,\'error\');})">Konfirmasi Batal</button></div>'
+  );
+}
+
+// --- DRAWER & SUBPAGES DRIVER ---
+function openDriverDrawer() {
+  var d = document.getElementById('drv-drawer');
+  var u = AppState.user;
+  var p = AppState.driverProfile;
+  d.innerHTML =
+    '<div class="drawer-panel">' +
+    '<div class="drawer-header">' +
+    '<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.2);">' +
+    '<img class="header-crest-md" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo Kab. Halmahera Timur">' +
+    '<strong style="font-size:13px;letter-spacing:0.3px;">PIGI HALTIM DRIVER</strong></div>' +
+    '<div style="font-weight:800;font-size:15px;">' + escHtml(u.namaLengkap) + '</div>' +
+    '<div style="font-size:12px;opacity:0.9;">' + escHtml(p ? p.driverId : '') + ' &bull; ' + escHtml(p ? p.statusPendaftaran : '') + '</div></div>' +
+    '<button class="drawer-menu-item" onclick="closeDriverDrawer();openDriverEarningsSubpage(\'HARIAN\')">Pendapatan, Komisi & Target</button>' +
+    '<button class="drawer-menu-item" onclick="closeDriverDrawer();openDriverPayoutSubpage()">Saldo & Pencairan Dana</button>' +
+    '<button class="drawer-menu-item" onclick="closeDriverDrawer();openDriverHistorySubpage()">Riwayat Perjalanan & Penilaian</button>' +
+    '<button class="drawer-menu-item" onclick="closeDriverDrawer();openDriverHelpSubpage()">Pusat Bantuan & Pengaduan</button>' +
+    '<button class="drawer-menu-item" onclick="closeDriverDrawer();openDriverProfileVehicleSubpage()">Pengaturan Profil & Kendaraan</button>' +
+    '<button class="drawer-menu-item" style="color:var(--red-600);" onclick="logoutAccount()">Keluar Akun</button>' +
+    '</div>';
+  d.classList.remove('hidden');
+}
+
+function closeDriverDrawer() { document.getElementById('drv-drawer').classList.add('hidden'); }
+function closeDriverSubpage() { document.getElementById('drv-subpage').classList.add('hidden'); }
+function showDriverSubpage(title, html) {
+  var wrap = document.getElementById('drv-subpage');
+  wrap.innerHTML =
+    '<div class="subpage-card">' +
+    '<div class="subpage-header"><button class="btn btn-sm" style="background:rgba(255,255,255,0.2);color:#fff;" onclick="closeDriverSubpage()">' + svgIcon('back', 16) + '</button>' +
+    '<div style="display:flex;align-items:center;gap:8px;"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><strong>' + escHtml(title) + '</strong></div><span></span></div>' +
+    '<div class="subpage-body">' + html + '</div></div>';
+  wrap.classList.remove('hidden');
+}
+
+function openDriverEarningsSubpage(periode) {
+  apiCall('getDriverEarnings', { periode: periode || 'HARIAN' }).then(function(e) {
+    showDriverSubpage('Dashboard Pendapatan Driver',
+      '<div class="role-pills">' +
+      '<button class="role-pill ' + (e.periode === 'HARIAN' ? 'active' : '') + '" onclick="openDriverEarningsSubpage(\'HARIAN\')">Harian</button>' +
+      '<button class="role-pill ' + (e.periode === 'MINGGUAN' ? 'active' : '') + '" onclick="openDriverEarningsSubpage(\'MINGGUAN\')">Mingguan</button>' +
+      '<button class="role-pill ' + (e.periode === 'BULANAN' ? 'active' : '') + '" onclick="openDriverEarningsSubpage(\'BULANAN\')">Bulanan</button></div>' +
+      '<div class="kpi-grid" style="grid-template-columns:1fr 1fr;">' +
+      '<div class="kpi-card"><div class="kpi-label">Pendapatan Kotor</div><div class="kpi-val" style="font-size:16px;">' + formatRp(e.pendapatanKotor) + '</div></div>' +
+      '<div class="kpi-card"><div class="kpi-label">Komisi Aplikasi</div><div class="kpi-val" style="font-size:16px;color:var(--red-600);">-' + formatRp(e.komisiAplikasi) + '</div></div>' +
+      '<div class="kpi-card"><div class="kpi-label">Pendapatan Bersih</div><div class="kpi-val" style="font-size:16px;color:var(--green-700);">' + formatRp(e.pendapatanBersih) + '</div></div>' +
+      '<div class="kpi-card"><div class="kpi-label">Tip & Bonus</div><div class="kpi-val" style="font-size:16px;">' + formatRp(e.totalTip + e.bonusInsentif) + '</div></div></div>' +
+      '<div class="card"><strong>Target Harian & Insentif</strong>' +
+      '<p style="font-size:12.5px;margin:6px 0 0;">Total Trip Periode Ini: <strong>' + e.tripCount + ' trip</strong><br>' +
+      'Target Harian: <strong>' + formatRp(e.targetHarianDriver) + '</strong> &rarr; Bonus: <strong>' + formatRp(e.bonusTarget) + '</strong></p></div>'
+    );
+  }).catch(function(err) { showToast(err.message, 'error'); });
+}
+
+function openDriverPayoutSubpage() {
+  Promise.all([apiCall('getDriverPayouts', {}), apiCall('getUserTransactions', { limit: 25 })]).then(function(res) {
+    var payouts = res[0] || [];
+    var trxs = (res[1] && res[1].items) ? res[1].items : [];
+    var payHtml = '';
+    for (var i = 0; i < payouts.length; i++) {
+      var p = payouts[i];
+      payHtml += '<div class="card"><div style="display:flex;justify-content:space-between;"><strong>' + escHtml(p.payoutId) + ' (' + formatRp(p.nominal) + ')</strong>' +
+        '<span class="badge ' + (p.status === 'DISETUJUI' ? 'badge-green' : (p.status === 'DITOLAK' ? 'badge-red' : 'badge-amber')) + '">' + escHtml(p.status) + '</span></div>' +
+        '<div style="font-size:12px;color:var(--slate-500);">' + escHtml(p.bankAtauEwallet) + ' - ' + escHtml(p.nomorRekening) + ' (' + escHtml(p.namaPemilik) + ')</div></div>';
+    }
+    var trxHtml = '';
+    for (var t = 0; t < trxs.length; t++) {
+      trxHtml += '<div style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:12px;">' +
+        '<div style="display:flex;justify-content:space-between;"><strong>' + escHtml(trxs[t].jenisTrx) + '</strong><span>' + (trxs[t].arah === 'DEBIT' ? '-' : '+') + formatRp(trxs[t].nominal) + '</span></div>' +
+        '<div style="color:var(--slate-500);">' + escHtml(trxs[t].keterangan) + '</div></div>';
+    }
+    showDriverSubpage('Saldo & Pencairan Dana',
+      '<div class="card"><div>Saldo Driver Tersedia</div><h2 style="margin:4px 0 10px;color:var(--green-700);">' + formatRp(AppState.user.saldoDompet) + '</h2>' +
+      '<div class="form-group"><label class="form-label">Nominal Pencairan (Min Rp 10.000)</label><input id="pay-out-nom" type="number" class="form-input" value="50000"></div>' +
+      '<div class="form-grid-2"><div class="form-group"><label class="form-label">Bank / E-Wallet</label><input id="pay-out-bank" class="form-input" placeholder="BRI / BCA / DANA"></div>' +
+      '<div class="form-group"><label class="form-label">No. Rekening / HP</label><input id="pay-out-rek" class="form-input"></div></div>' +
+      '<div class="form-group"><label class="form-label">Nama Pemilik Rekening</label><input id="pay-out-nama" class="form-input" value="' + escHtml(AppState.user.namaLengkap) + '"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="submitDriverPayout()">Ajukan Pencairan Saldo</button></div>' +
+      '<h4>Status Pencairan</h4>' + (payHtml || '<div class="card">Belum ada pengajuan pencairan.</div>') +
+      '<div class="card"><h4>Riwayat Transaksi Saldo</h4>' + (trxHtml || 'Belum ada transaksi.') + '</div>'
+    );
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function submitDriverPayout() {
+  apiCall('requestPayout', {
+    nominal: document.getElementById('pay-out-nom').value,
+    bankAtauEwallet: document.getElementById('pay-out-bank').value,
+    nomorRekening: document.getElementById('pay-out-rek').value,
+    namaPemilik: document.getElementById('pay-out-nama').value
+  }).then(function(res) {
+    AppState.user.saldoDompet = res.saldoBaru;
+    showToast('Pengajuan pencairan ' + res.payoutId + ' terkirim!', 'success');
+    openDriverPayoutSubpage();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openDriverHistorySubpage() {
+  apiCall('getOrderHistory', { limit: 30 }).then(function(res) {
+    var items = res.items || [];
+    var reviews = (DrvState.dashboard && DrvState.dashboard.reviews) ? DrvState.dashboard.reviews : [];
+    var html = '<h4>Riwayat Perjalanan</h4>';
+    for (var i = 0; i < items.length; i++) {
+      var o = items[i];
+      html += '<div class="card"><div style="display:flex;justify-content:space-between;"><strong>' + escHtml(o.orderId) + '</strong>' +
+        '<span class="badge badge-green">' + escHtml(o.statusOrder) + '</span></div>' +
+        '<div style="font-size:12px;margin-top:4px;">' + escHtml(o.pickupAlamat) + ' &rarr; ' + escHtml(o.tujuanAlamat) + '</div>' +
+        '<div style="font-size:12px;font-weight:700;margin-top:4px;">Bersih: ' + formatRp(o.pendapatanDriver) + ' &bull; Rating: ' + (o.rating || '-') + ' ★</div></div>';
+    }
+    html += '<h4>Riwayat Penilaian Penumpang</h4>';
+    for (var r = 0; r < reviews.length; r++) {
+      html += '<div class="card"><strong>' + reviews[r].rating + ' ★</strong> (' + escHtml(reviews[r].orderId) + ')<br><span style="font-size:12px;">' + escHtml(reviews[r].ulasan || '-') + '</span></div>';
+    }
+    showDriverSubpage('Riwayat & Penilaian Driver', html);
+  });
+}
+
+function openDriverHelpSubpage() {
+  apiCall('getUserComplaints', {}).then(function(list) {
+    var cmpHtml = '';
+    for (var i = 0; i < list.length; i++) {
+      cmpHtml += '<div class="card"><strong>' + escHtml(list[i].complaintId) + '</strong> (' + escHtml(list[i].status) + ')<br>' +
+        escHtml(list[i].judul) + (list[i].balasan ? '<div style="margin-top:4px;font-size:12px;color:var(--green-700);">Admin: ' + escHtml(list[i].balasan) + '</div>' : '') + '</div>';
+    }
+    showDriverSubpage('Pusat Bantuan & Pengaduan Driver',
+      '<div class="card"><h4>Ajukan Pengaduan (Penumpang / Sistem)</h4>' +
+      '<div class="form-group"><label class="form-label">Kategori</label><select id="cmp-kat" class="form-select"><option>Pengaduan Penumpang</option><option>Kendala Saldo / Komisi</option><option>Aplikasi / Teknis</option></select></div>' +
+      '<div class="form-group"><label class="form-label">ID Order (Opsional)</label><input id="cmp-ord" class="form-input"></div>' +
+      '<div class="form-group"><label class="form-label">Judul</label><input id="cmp-jdl" class="form-input"></div>' +
+      '<div class="form-group"><label class="form-label">Deskripsi</label><textarea id="cmp-desc" class="form-textarea" rows="3"></textarea></div>' +
+      '<div class="form-group"><label class="form-label">Bukti Foto</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'CMP_DRV\',\'cmp-bukti-url\',null,false)"><input type="hidden" id="cmp-bukti-url"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="submitUserComplaint()">Kirim Pengaduan</button></div>' + cmpHtml
+    );
+  });
+}
+
+function openDriverProfileVehicleSubpage() {
+  var u = AppState.user;
+  var p = AppState.driverProfile;
+  var services = (AppState.bootstrap && AppState.bootstrap.services) ? AppState.bootstrap.services : [];
+  var srvOpts = services.map(function(s) {
+    return '<option value="' + escHtml(s.serviceId) + '" ' + (s.serviceId === p.serviceId ? 'selected' : '') + '>' + escHtml(s.namaLayanan) + '</option>';
+  }).join('');
+
+  showDriverSubpage('Pengaturan Profil & Kendaraan',
+    '<div class="card"><h4>Profil Driver</h4>' +
+    '<div class="form-group"><label class="form-label">Foto Profil</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'PROF_DRV\',\'dprof-foto\',null,false)"><input type="hidden" id="dprof-foto" value="' + escHtml(u.fotoProfilUrl) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Nama Lengkap</label><input id="dprof-nama" class="form-input" value="' + escHtml(u.namaLengkap) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Alamat</label><input id="dprof-alamat" class="form-input" value="' + escHtml(p.alamatLengkap) + '"></div>' +
+    '<button class="btn btn-primary btn-block" onclick="saveDriverProfile()">Simpan Profil</button></div>' +
+    '<div class="card"><h4>Pengajuan Perubahan Kendaraan (Butuh Persetujuan Admin)</h4>' +
+    (p.pengajuanUbahKendaraan ? '<div class="badge badge-amber" style="margin-bottom:8px;">Pengajuan terakhir: ' + escHtml(p.pengajuanUbahKendaraan.nomorPolisi) + ' (' + escHtml(p.pengajuanUbahKendaraan.status) + ')</div>' : '') +
+    '<div class="form-group"><label class="form-label">Layanan</label><select id="dveh-srv" class="form-select">' + srvOpts + '</select></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Merek & Tipe</label><input id="dveh-merek" class="form-input" value="' + escHtml(p.merekTipe) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Tahun</label><input id="dveh-tahun" class="form-input" value="' + escHtml(p.tahunKendaraan) + '"></div></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Warna</label><input id="dveh-warna" class="form-input" value="' + escHtml(p.warnaKendaraan) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Nomor Polisi</label><input id="dveh-nopol" class="form-input" value="' + escHtml(p.nomorPolisi) + '"></div></div>' +
+    '<div class="form-group"><label class="form-label">Kapasitas Penumpang Dewasa</label><input id="dveh-cap" type="number" class="form-input" value="' + p.kapasitasDewasa + '"></div>' +
+    '<div class="form-group"><label class="form-label">Foto Kendaraan Baru</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'VEH_CHG\',\'dveh-foto\',null,false)"><input type="hidden" id="dveh-foto" value="' + escHtml(p.fotoKendaraanUrl) + '"></div>' +
+    '<button class="btn btn-outline btn-block" onclick="submitDriverVehChange()">Ajukan Perubahan ke Admin</button></div>'
+  );
+}
+
+function saveDriverProfile() {
+  apiCall('updateProfile', {
+    namaLengkap: document.getElementById('dprof-nama').value,
+    fotoProfilUrl: document.getElementById('dprof-foto').value,
+    alamatLengkap: document.getElementById('dprof-alamat').value
+  }).then(function() {
+    showToast('Profil driver diperbarui!', 'success');
+    refreshDriverDashboard();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function submitDriverVehChange() {
+  apiCall('requestVehicleChange', {
+    serviceId: document.getElementById('dveh-srv').value,
+    merekTipe: document.getElementById('dveh-merek').value,
+    tahunKendaraan: document.getElementById('dveh-tahun').value,
+    warnaKendaraan: document.getElementById('dveh-warna').value,
+    nomorPolisi: document.getElementById('dveh-nopol').value,
+    kapasitasDewasa: Number(document.getElementById('dveh-cap').value),
+    fotoKendaraanUrl: document.getElementById('dveh-foto').value
+  }).then(function() {
+    showToast('Pengajuan perubahan kendaraan dikirim ke Admin!', 'success');
+    refreshDriverDashboard();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+</script>

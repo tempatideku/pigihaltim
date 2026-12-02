@@ -1,0 +1,1032 @@
+<script>
+/**
+ * ============================================================================
+ * PIGI HALTIM - js_passenger.html
+ * Mode Penumpang Lengkap bergaya Clean Green-White Rideo:
+ * Peta, GPS, Pin Drag, Rumah/Kantor/Favorit/Riwayat, Penumpang Dewasa +/-,
+ * Adaptasi Kendaraan, Estimasi & Rincian Biaya, Pelacakan Driver, Chat,
+ * Telepon, Share Trip, SOS Darurat, Ubah Tujuan/Singgah, Batal, QRIS/Tunai/PG,
+ * Rating/Ulasan/Tip, Riwayat, Pengaduan, dan Pengaturan Profil.
+ * ============================================================================
+ */
+
+var PaxState = {
+  step: 'IDLE', // IDLE | PICK_LOC | CHOOSE_SERVICE | ACTIVE_TRIP | RATE_TRIP
+  pickup: { label: 'Kota Maba (Lokasi GPS)', lat: 0.7069, lng: 128.2886 },
+  tujuan: null,
+  stops: [],
+  selectingTarget: 'TUJUAN', // PICKUP | TUJUAN | STOP
+  jumlahDewasa: 1,
+  estimate: null,
+  selectedServiceId: '',
+  kodePromo: '',
+  metodeBayar: 'TUNAI',
+  activeDetail: null,
+  lastSeenStatus: '',
+  map: null,
+  markers: { pickup: null, tujuan: null, driver: null, nearby: [], routeLine: null, zones: [] }
+};
+
+function initPassengerMode() {
+  PaxState.step = 'IDLE';
+  PaxState.activeDetail = null;
+  PaxState.lastSeenStatus = '';
+  renderPassengerShell();
+  detectPassengerGps();
+  syncPassengerActiveOrder(true);
+
+  AppState.pollTimer = setInterval(function() {
+    if (AppState.user && AppState.user.role === 'PENUMPANG') {
+      syncPassengerActiveOrder(false);
+    }
+  }, 6000);
+}
+
+function renderPassengerShell() {
+  var mv = document.getElementById('main-viewport');
+  mv.innerHTML =
+    '<div class="mobile-stage"><div class="mobile-shell">' +
+    '<div class="map-workspace">' +
+    '<div id="pax-map" class="map-canvas"></div>' +
+    '<div class="map-top-bar">' +
+    '<button class="btn-icon" title="Menu" onclick="openPaxDrawer()">' + svgIcon('menu', 19) + '</button>' +
+    '<div class="zone-chip" id="pax-zone-chip"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span>Halmahera Timur</span></div>' +
+    '<div style="display:flex;gap:6px;">' +
+    '<button class="btn-icon" title="GPS Saya" onclick="detectPassengerGps()">' + svgIcon('gps', 18) + '</button>' +
+    '<button class="btn-icon notif-badge-wrap" title="Notifikasi" onclick="openNotificationsSubpage()">' + svgIcon('bell', 18) + '</button>' +
+    '</div></div>' +
+    '<div id="pax-bottom-sheet" class="bottom-sheet"></div>' +
+    '</div>' +
+    '<div id="pax-drawer" class="drawer-backdrop hidden" onclick="if(event.target===this)closePaxDrawer()"></div>' +
+    '<div id="pax-subpage" class="subpage-wrap hidden"></div>' +
+    '</div></div>';
+
+  initPassengerMap();
+  renderPaxBottomSheet();
+}
+
+function initPassengerMap() {
+  if (PaxState.map) { try { PaxState.map.remove(); } catch (e) {} }
+  var map = L.map('pax-map', { zoomControl: false }).setView([PaxState.pickup.lat, PaxState.pickup.lng], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: 'OSM' }).addTo(map);
+  PaxState.map = map;
+
+  // Gambar polygon zona operasional Halmahera Timur
+  var zones = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
+  for (var i = 0; i < zones.length; i++) {
+    var z = zones[i];
+    if (z.polygon && z.polygon.length >= 3) {
+      L.polygon(z.polygon, { color: '#16A34A', weight: 1.5, fillColor: '#16A34A', fillOpacity: 0.06 }).addTo(map).bindTooltip(z.namaZona);
+    }
+  }
+
+  // Klik peta untuk memindahkan pin saat memilih lokasi
+  map.on('click', function(ev) {
+    if (PaxState.step !== 'PICK_LOC') return;
+    var lat = Math.round(ev.latlng.lat * 100000) / 100000;
+    var lng = Math.round(ev.latlng.lng * 100000) / 100000;
+    var lbl = 'Titik Peta (' + lat + ', ' + lng + ')';
+    applyPickedCoordinate(lat, lng, lbl);
+  });
+
+  refreshPassengerMapMarkers();
+}
+
+function detectPassengerGps() {
+  if (!navigator.geolocation) {
+    refreshNearbyDriversOnMap();
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(
+    function(pos) {
+      PaxState.pickup.lat = pos.coords.latitude;
+      PaxState.pickup.lng = pos.coords.longitude;
+      PaxState.pickup.label = 'Lokasi GPS Saat Ini';
+      if (PaxState.map) PaxState.map.setView([PaxState.pickup.lat, PaxState.pickup.lng], 14);
+      refreshPassengerMapMarkers();
+      refreshNearbyDriversOnMap();
+    },
+    function() {
+      refreshNearbyDriversOnMap();
+    },
+    { enableHighAccuracy: true, timeout: 6000 }
+  );
+}
+
+function refreshNearbyDriversOnMap() {
+  apiCall('getNearbyDrivers', { lat: PaxState.pickup.lat, lng: PaxState.pickup.lng, jumlahDewasa: PaxState.jumlahDewasa }).then(function(list) {
+    if (!PaxState.map) return;
+    for (var i = 0; i < PaxState.markers.nearby.length; i++) {
+      PaxState.map.removeLayer(PaxState.markers.nearby[i]);
+    }
+    PaxState.markers.nearby = [];
+    for (var j = 0; j < list.length; j++) {
+      var d = list[j];
+      if (!d.lat || !d.lng) continue;
+      var katLower = String(d.kategoriKendaraan || '').toLowerCase();
+      var nearbyIcon = katLower.indexOf('bajaj') >= 0 ? 'bajaj' : (katLower.indexOf('motor') >= 0 ? 'motor' : 'car');
+      var iconHtml = '<div style="background:#16A34A;color:#fff;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.25);">' +
+        svgIcon(nearbyIcon, 14) + '</div>';
+      var mk = L.marker([d.lat, d.lng], { icon: L.divIcon({ html: iconHtml, className: '', iconSize: [28, 28] }) })
+        .addTo(PaxState.map)
+        .bindPopup(escHtml(d.merekTipe) + ' (' + d.kapasitasDewasa + ' org)');
+      PaxState.markers.nearby.push(mk);
+    }
+    var chip = document.getElementById('pax-zone-chip');
+    if (chip && PaxState.step === 'IDLE') {
+      chip.innerHTML = '<img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span class="zone-dot"></span><span>' + list.length + ' Driver Aktif</span>';
+    }
+  }).catch(function() {});
+}
+
+function refreshPassengerMapMarkers() {
+  var map = PaxState.map;
+  if (!map) return;
+  if (PaxState.markers.pickup) map.removeLayer(PaxState.markers.pickup);
+  if (PaxState.markers.tujuan) map.removeLayer(PaxState.markers.tujuan);
+  if (PaxState.markers.driver) map.removeLayer(PaxState.markers.driver);
+  if (PaxState.markers.routeLine) map.removeLayer(PaxState.markers.routeLine);
+
+  // Pickup marker (bisa digeser/drag saat PICK_LOC)
+  var pPin = L.divIcon({
+    html: '<div style="background:#16A34A;color:#fff;width:26px;height:26px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;">J</div>',
+    className: '', iconSize: [26, 26], iconAnchor: [13, 13]
+  });
+  PaxState.markers.pickup = L.marker([PaxState.pickup.lat, PaxState.pickup.lng], { icon: pPin, draggable: PaxState.step === 'PICK_LOC' }).addTo(map);
+  PaxState.markers.pickup.on('dragend', function(ev) {
+    var ll = ev.target.getLatLng();
+    PaxState.pickup.lat = Math.round(ll.lat * 100000) / 100000;
+    PaxState.pickup.lng = Math.round(ll.lng * 100000) / 100000;
+    PaxState.pickup.label = 'Pin Jemput (' + PaxState.pickup.lat + ', ' + PaxState.pickup.lng + ')';
+    renderPaxBottomSheet();
+  });
+
+  if (PaxState.tujuan) {
+    var dPin = L.divIcon({
+      html: '<div style="background:#0F172A;color:#fff;width:26px;height:26px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;">T</div>',
+      className: '', iconSize: [26, 26], iconAnchor: [13, 13]
+    });
+    PaxState.markers.tujuan = L.marker([PaxState.tujuan.lat, PaxState.tujuan.lng], { icon: dPin, draggable: PaxState.step === 'PICK_LOC' }).addTo(map);
+    PaxState.markers.tujuan.on('dragend', function(ev) {
+      var ll = ev.target.getLatLng();
+      PaxState.tujuan.lat = Math.round(ll.lat * 100000) / 100000;
+      PaxState.tujuan.lng = Math.round(ll.lng * 100000) / 100000;
+      PaxState.tujuan.label = 'Pin Tujuan (' + PaxState.tujuan.lat + ', ' + PaxState.tujuan.lng + ')';
+      renderPaxBottomSheet();
+    });
+  }
+
+  if (PaxState.estimate && PaxState.estimate.geometryCoords) {
+    PaxState.markers.routeLine = L.polyline(PaxState.estimate.geometryCoords, { color: '#16A34A', weight: 4.5, opacity: 0.85 }).addTo(map);
+    try { map.fitBounds(PaxState.markers.routeLine.getBounds(), { padding: [50, 140] }); } catch (e) {}
+  }
+
+  if (PaxState.activeDetail && PaxState.activeDetail.driver && PaxState.activeDetail.driver.lat) {
+    var drv = PaxState.activeDetail.driver;
+    var drvPin = L.divIcon({
+      html: '<div style="background:#15803D;color:#fff;width:34px;height:34px;border-radius:50%;border:3px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;">' + svgIcon('car', 17) + '</div>',
+      className: '', iconSize: [34, 34], iconAnchor: [17, 17]
+    });
+    PaxState.markers.driver = L.marker([drv.lat, drv.lng], { icon: drvPin }).addTo(map).bindPopup(escHtml(drv.namaLengkap));
+  }
+}
+
+function syncPassengerActiveOrder(initial) {
+  apiCall('getActiveOrder', {}).then(function(detail) {
+    if (detail && detail.order) {
+      var ord = detail.order;
+      if (PaxState.lastSeenStatus && PaxState.lastSeenStatus !== ord.statusOrder) {
+        var statusMsgMap = {
+          'DITERIMA': 'Driver menerima pesanan Anda!',
+          'MENUJU_PENJEMPUTAN': 'Driver sedang menuju lokasi penjemputan.',
+          'TIBA': 'Driver telah tiba di lokasi penjemputan!',
+          'BERLANGSUNG': 'Perjalanan Anda dimulai.'
+        };
+        if (statusMsgMap[ord.statusOrder]) showToast(statusMsgMap[ord.statusOrder], 'success');
+      }
+      PaxState.lastSeenStatus = ord.statusOrder;
+      PaxState.activeDetail = detail;
+      PaxState.pickup = { label: ord.pickupAlamat, lat: ord.pickupLat, lng: ord.pickupLng };
+      PaxState.tujuan = { label: ord.tujuanAlamat, lat: ord.tujuanLat, lng: ord.tujuanLng };
+      PaxState.step = 'ACTIVE_TRIP';
+      renderPaxBottomSheet();
+      refreshPassengerMapMarkers();
+    } else if (PaxState.step === 'ACTIVE_TRIP' && PaxState.activeDetail && PaxState.activeDetail.order) {
+      // Cek status terakhir apakah baru SELESAI atau DIBATALKAN
+      apiCall('getOrderDetail', { orderId: PaxState.activeDetail.order.orderId }).then(function(fin) {
+        PaxState.activeDetail = fin;
+        if (fin.order.statusOrder === 'SELESAI') {
+          showToast('Perjalanan selesai! Silakan beri rating driver.', 'success');
+          PaxState.step = 'RATE_TRIP';
+        } else {
+          showToast('Pesanan berstatus ' + fin.order.statusOrder, 'warn');
+          PaxState.step = 'IDLE';
+          PaxState.activeDetail = null;
+        }
+        PaxState.lastSeenStatus = '';
+        renderPaxBottomSheet();
+      }).catch(function() {
+        PaxState.step = 'IDLE';
+        PaxState.activeDetail = null;
+        renderPaxBottomSheet();
+      });
+    } else if (initial) {
+      refreshNearbyDriversOnMap();
+    }
+  }).catch(function() {});
+}
+
+function renderPaxBottomSheet() {
+  var sheet = document.getElementById('pax-bottom-sheet');
+  if (!sheet) return;
+  var u = AppState.user;
+
+  if (PaxState.step === 'IDLE') {
+    var banners = (AppState.bootstrap && AppState.bootstrap.banners) ? AppState.bootstrap.banners : [];
+    var bannerHtml = banners.length > 0 ? (
+      '<div style="background:linear-gradient(120deg,#16A34A,#15803D);color:#fff;border-radius:14px;padding:11px 14px;margin-bottom:10px;">' +
+      '<div style="font-weight:800;font-size:13px;">' + escHtml(banners[0].judul) + '</div>' +
+      '<div style="font-size:11.5px;opacity:0.92;margin-top:2px;">' + escHtml(banners[0].konten) + '</div></div>'
+    ) : '';
+
+    var quickChips = '';
+    if (u.alamatRumah && u.alamatRumah.label) {
+      quickChips += '<button class="quick-loc-chip" onclick="quickSelectDest(\'RUMAH\')">Rumah</button>';
+    }
+    if (u.alamatKantor && u.alamatKantor.label) {
+      quickChips += '<button class="quick-loc-chip" onclick="quickSelectDest(\'KANTOR\')">Kantor</button>';
+    }
+    var favs = u.lokasiFavorit || [];
+    for (var f = 0; f < Math.min(favs.length, 4); f++) {
+      quickChips += '<button class="quick-loc-chip" onclick="quickSelectFav(' + f + ')">' + escHtml(favs[f].label) + '</button>';
+    }
+
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      bannerHtml +
+      '<div style="font-size:12px;color:var(--slate-500);margin-bottom:4px;">Halo, <strong>' + escHtml(u.namaLengkap) + '</strong></div>' +
+      '<div class="search-trigger-box" onclick="openPickLocationStep()">' +
+      '<span style="color:var(--green-600);">' + svgIcon('pin', 20) + '</span>' +
+      '<span style="font-weight:700;color:var(--slate-700);">Mau pergi ke mana hari ini?</span>' +
+      '</div>' +
+      '<div class="quick-loc-row">' + quickChips +
+      '<button class="quick-loc-chip" style="background:var(--slate-100);color:var(--slate-700);border-color:var(--slate-200);" onclick="openPaxSavedLocations()">+ Atur Alamat</button>' +
+      '</div>';
+  } else if (PaxState.step === 'PICK_LOC') {
+    var stopsHtml = '';
+    for (var s = 0; s < PaxState.stops.length; s++) {
+      stopsHtml += '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;background:var(--slate-50);padding:7px 10px;border-radius:10px;">' +
+        '<span class="badge badge-amber">Singgah ' + (s + 1) + '</span>' +
+        '<span style="flex:1;font-size:12px;">' + escHtml(PaxState.stops[s].label) + '</span>' +
+        '<button class="btn btn-sm btn-secondary" onclick="PaxState.stops.splice(' + s + ',1);renderPaxBottomSheet();">x</button></div>';
+    }
+
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+      '<strong style="font-size:15px;">Tentukan Lokasi Perjalanan</strong>' +
+      '<button class="btn btn-sm btn-secondary" onclick="PaxState.step=\'IDLE\';renderPaxBottomSheet();refreshPassengerMapMarkers();">Batal</button></div>' +
+      '<div style="font-size:11.5px;color:var(--green-700);margin-bottom:8px;">Tip: Klik di peta atau geser pin (J / T) untuk memindahkan titik lokasi.</div>' +
+      '<div class="form-group" style="margin-bottom:8px;">' +
+      '<label class="form-label">Lokasi Penjemputan <span style="color:var(--green-600);cursor:pointer;" onclick="PaxState.selectingTarget=\'PICKUP\';renderPaxBottomSheet();">' + (PaxState.selectingTarget === 'PICKUP' ? '(Aktif di Peta)' : '(Klik untuk pilih)') + '</span></label>' +
+      '<input id="pax-search-pickup" class="form-input" value="' + escHtml(PaxState.pickup.label) + '" oninput="runPlaceSearch(this.value,\'PICKUP\')" onfocus="PaxState.selectingTarget=\'PICKUP\'"></div>' +
+      stopsHtml +
+      '<div class="form-group" style="margin-bottom:8px;">' +
+      '<label class="form-label">Lokasi Tujuan <span style="color:var(--green-600);cursor:pointer;" onclick="PaxState.selectingTarget=\'TUJUAN\';renderPaxBottomSheet();">' + (PaxState.selectingTarget === 'TUJUAN' ? '(Aktif di Peta)' : '(Klik untuk pilih)') + '</span></label>' +
+      '<input id="pax-search-tujuan" class="form-input" placeholder="Cari tujuan di Halmahera Timur..." value="' + escHtml(PaxState.tujuan ? PaxState.tujuan.label : '') + '" oninput="runPlaceSearch(this.value,\'TUJUAN\')" onfocus="PaxState.selectingTarget=\'TUJUAN\'"></div>' +
+      '<div style="display:flex;gap:8px;margin-bottom:8px;">' +
+      '<button class="btn btn-sm btn-outline" onclick="PaxState.selectingTarget=\'STOP\';runPlaceSearch(\'\',\'STOP\');showToast(\'Cari atau klik peta untuk titik pemberhentian\',\'warn\');">+ Titik Pemberhentian</button>' +
+      '<button class="btn btn-sm btn-secondary" onclick="runPlaceSearch(\'\', PaxState.selectingTarget)">Daftar Tempat Haltim</button></div>' +
+      '<div id="pax-place-results" style="max-height:150px;overflow-y:auto;margin-bottom:10px;"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="proceedToServiceChoice()">Lanjut Pilih Kendaraan & Tarif</button>';
+    runPlaceSearch('', PaxState.selectingTarget);
+  } else if (PaxState.step === 'CHOOSE_SERVICE') {
+    var est = PaxState.estimate;
+    if (!est) return;
+    var srvHtml = '';
+    var selectedOpt = null;
+    for (var i = 0; i < est.serviceOptions.length; i++) {
+      var opt = est.serviceOptions[i];
+      if (!opt.eligibleCapacity && PaxState.selectedServiceId === opt.serviceId) PaxState.selectedServiceId = '';
+      if (opt.eligibleCapacity && !PaxState.selectedServiceId) PaxState.selectedServiceId = opt.serviceId;
+      if (opt.serviceId === PaxState.selectedServiceId) selectedOpt = opt;
+
+      srvHtml +=
+        '<div class="service-card ' + (opt.eligibleCapacity ? '' : 'disabled') + ' ' + (PaxState.selectedServiceId === opt.serviceId ? 'selected' : '') + '" ' +
+        'onclick="' + (opt.eligibleCapacity ? 'selectPaxService(\'' + escHtml(opt.serviceId) + '\')' : 'showToast(\'' + escHtml(opt.capacityWarning) + '\',\'warn\')') + '">' +
+        '<div style="display:flex;align-items:center;gap:10px;">' +
+        '<div class="service-icon-box">' + svgIcon(opt.ikonTipe, 22) + '</div>' +
+        '<div><div style="font-weight:800;font-size:13.5px;">' + escHtml(opt.namaLayanan) + '</div>' +
+        '<div style="font-size:11.5px;color:var(--slate-500);">Maks ' + opt.kapasitasMaxDewasa + ' dewasa &bull; ' + opt.availableDriversCount + ' driver siap</div>' +
+        (!opt.eligibleCapacity ? '<div style="font-size:11px;color:var(--red-600);font-weight:700;">' + escHtml(opt.capacityWarning) + '</div>' : '') +
+        '</div></div>' +
+        '<div style="text-align:right;"><div style="font-weight:800;color:var(--green-700);">' + formatRp(opt.fare.totalTarif) + '</div>' +
+        (opt.fare.biayaPenumpangTambahan > 0 ? '<div style="font-size:10.5px;color:var(--slate-500);">Tarif ' + (opt.fare.jumlahDewasa || PaxState.jumlahDewasa) + ' org (+' + formatRp(opt.fare.biayaPenumpangTambahan) + ')</div>' : '') +
+        (opt.fare.diskonNominal > 0 ? '<div style="font-size:10.5px;text-decoration:line-through;color:var(--slate-500);">' + formatRp(opt.fare.subtotal) + '</div>' : '') +
+        '</div></div>';
+    }
+
+    var pgEnabled = AppState.bootstrap && AppState.bootstrap.paymentGatewayEnabled;
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+      '<div><strong>Estimasi ' + est.jarakKm + ' km &bull; ~' + est.durasiMenit + ' mnt</strong></div>' +
+      '<button class="btn btn-sm btn-secondary" onclick="PaxState.step=\'PICK_LOC\';renderPaxBottomSheet();refreshPassengerMapMarkers();">Ubah Rute</button></div>' +
+      (est.zoneNotice ? '<div class="card" style="background:var(--amber-50);border-color:#FCD34D;padding:8px 10px;font-size:12px;margin-bottom:8px;">' + escHtml(est.zoneNotice) + '</div>' : '') +
+      '<div class="pax-bar">' +
+      '<div><div style="font-weight:800;font-size:13px;">Jumlah Penumpang Dewasa</div>' +
+      '<div style="font-size:11px;color:var(--slate-500);">Pilihan kendaraan menyesuaikan kapasitas</div></div>' +
+      '<div class="pax-stepper">' +
+      '<button class="pax-btn" onclick="changeAdultCount(-1)" ' + (PaxState.jumlahDewasa <= 1 ? 'disabled' : '') + '>-</button>' +
+      '<strong style="min-width:20px;text-align:center;font-size:16px;">' + PaxState.jumlahDewasa + '</strong>' +
+      '<button class="pax-btn" onclick="changeAdultCount(1)">+</button>' +
+      '</div></div>' +
+      srvHtml +
+      '<div style="display:flex;gap:6px;margin:8px 0;">' +
+      '<input id="pax-promo-input" class="form-input" style="padding:8px 10px;" placeholder="Kode Promo / Voucher" value="' + escHtml(PaxState.kodePromo) + '">' +
+      '<button class="btn btn-sm btn-outline" onclick="applyPaxPromo()">Pakai</button>' +
+      (selectedOpt ? '<button class="btn btn-sm btn-secondary" onclick="openFareBreakdownModal()">Rincian</button>' : '') +
+      '</div>' +
+      '<div class="form-group" style="margin-bottom:10px;"><label class="form-label">Metode Pembayaran</label>' +
+      '<select id="pax-pay-method" class="form-select" onchange="PaxState.metodeBayar=this.value">' +
+      '<option value="TUNAI" ' + (PaxState.metodeBayar === 'TUNAI' ? 'selected' : '') + '>Tunai (Bayar langsung ke Driver)</option>' +
+      '<option value="QRIS" ' + (PaxState.metodeBayar === 'QRIS' ? 'selected' : '') + '>QRIS PIGI HALTIM</option>' +
+      (pgEnabled ? '<option value="PAYMENT_GATEWAY" ' + (PaxState.metodeBayar === 'PAYMENT_GATEWAY' ? 'selected' : '') + '>Payment Gateway Otomatis</option>' : '') +
+      '</select></div>' +
+      '<button class="btn btn-primary btn-block" ' + ((est.blockedByZone || !selectedOpt) ? 'disabled' : '') + ' onclick="confirmAndCreateOrder()">Konfirmasi & Pesan Sekarang</button>';
+  } else if (PaxState.step === 'ACTIVE_TRIP') {
+    var det = PaxState.activeDetail;
+    var ord = det.order;
+    var drv = det.driver;
+    var statusLabelMap = {
+      'MENUNGGU_DRIVER': 'Mencari Driver Terdekat...',
+      'DITERIMA': 'Driver Ditemukan & Bersiap',
+      'MENUJU_PENJEMPUTAN': 'Driver Menuju Lokasi Jemput',
+      'TIBA': 'Driver Sudah Tiba di Titik Jemput!',
+      'BERLANGSUNG': 'Dalam Perjalanan ke Tujuan'
+    };
+
+    var driverHtml = drv ? (
+      '<div class="driver-info-card" style="margin:10px 0;">' +
+      (drv.fotoProfilUrl ? '<img class="avatar-img" src="' + escHtml(drv.fotoProfilUrl) + '">' : '<div class="avatar-img">' + escHtml(drv.namaLengkap.charAt(0)) + '</div>') +
+      '<div style="flex:1;min-width:0;">' +
+      '<div style="font-weight:800;font-size:14px;">' + escHtml(drv.namaLengkap) + ' &bull; <span style="color:#D97706;">' + drv.ratingRata + ' ★</span></div>' +
+      '<div style="font-size:12px;color:var(--slate-700);">' + escHtml(drv.merekTipe) + ' (' + escHtml(drv.warnaKendaraan) + ')</div>' +
+      '<div style="display:flex;gap:6px;align-items:center;margin-top:4px;">' +
+      '<span class="badge badge-green">' + escHtml(drv.nomorPolisi) + '</span>' +
+      (drv.etaMenit ? '<span class="badge badge-slate">ETA ~' + drv.etaMenit + ' mnt</span>' : '') +
+      '</div></div></div>' +
+      '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;">' +
+      '<button class="btn btn-sm btn-outline" onclick="openOrderChatModal(\'' + escHtml(ord.orderId) + '\')">' + svgIcon('chat', 14) + ' Chat</button>' +
+      '<a class="btn btn-sm btn-outline" href="tel:' + escHtml(drv.nomorHP) + '">' + svgIcon('phone', 14) + ' Telp</a>' +
+      '<button class="btn btn-sm btn-secondary" onclick="shareTripInfo(\'' + escHtml(ord.orderId) + '\',\'' + escHtml(ord.shareToken) + '\')">Bagikan</button>' +
+      '<button class="btn btn-sm btn-danger" onclick="openSosModal(\'' + escHtml(ord.orderId) + '\')">SOS</button>' +
+      '</div>'
+    ) : (
+      '<div class="card" style="text-align:center;background:var(--green-50);margin:10px 0;">' +
+      '<div class="splash-loader" style="border-color:rgba(22,163,74,0.2);border-top-color:var(--green-600);margin-bottom:8px;"></div>' +
+      '<strong>Menghubungkan ke driver ' + escHtml(det.service ? det.service.namaLayanan : '') + ' terdekat...</strong></div>'
+    );
+
+    var payActionHtml = '';
+    if (ord.metodeBayar !== 'TUNAI' && ord.statusBayar !== 'LUNAS') {
+      payActionHtml = '<button class="btn btn-amber btn-sm btn-block" style="margin-bottom:8px;" onclick="openPaymentActionModal(\'' + escHtml(ord.orderId) + '\')">Bayar ' + escHtml(ord.metodeBayar) + ' (' + formatRp(ord.totalTarif) + ') - Status: ' + escHtml(ord.statusBayar) + '</button>';
+    }
+
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+      '<span class="badge badge-green">' + escHtml(statusLabelMap[ord.statusOrder] || ord.statusOrder) + '</span>' +
+      '<strong style="font-size:13px;">' + escHtml(ord.orderId) + ' &bull; ' + formatRp(ord.totalTarif) + '</strong></div>' +
+      driverHtml +
+      '<div style="font-size:12px;color:var(--slate-700);margin-bottom:8px;">' +
+      '<div><strong>Jemput:</strong> ' + escHtml(ord.pickupAlamat) + '</div>' +
+      '<div><strong>Tujuan:</strong> ' + escHtml(ord.tujuanAlamat) + ' (' + ord.jumlahDewasa + ' dewasa)</div></div>' +
+      payActionHtml +
+      '<div style="display:flex;gap:8px;">' +
+      (ord.statusOrder !== 'BERLANGSUNG' ? '<button class="btn btn-sm btn-danger" style="flex:1;" onclick="openCancelReasonsModal(\'' + escHtml(ord.orderId) + '\')">Batalkan Pesanan</button>' : '') +
+      '<button class="btn btn-sm btn-secondary" style="flex:1;" onclick="openChangeDestinationModal(\'' + escHtml(ord.orderId) + '\')">Ubah Tujuan</button>' +
+      '<button class="btn btn-sm btn-outline" onclick="openReceiptModal(\'' + escHtml(ord.orderId) + '\')">Struk</button>' +
+      '</div>';
+  } else if (PaxState.step === 'RATE_TRIP') {
+    var detR = PaxState.activeDetail;
+    var ordR = detR.order;
+    var drvR = detR.driver;
+    sheet.innerHTML =
+      '<div class="sheet-handle"></div>' +
+      '<div style="text-align:center;">' +
+      '<div class="badge badge-green" style="margin-bottom:8px;">Perjalanan Selesai</div>' +
+      '<h3 style="margin:0 0 6px;">Terima Kasih! Beri Rating Driver</h3>' +
+      (drvR ? '<p style="margin:0 0 10px;font-size:13px;color:var(--slate-500);">' + escHtml(drvR.namaLengkap) + ' &bull; ' + escHtml(drvR.nomorPolisi) + '</p>' : '') +
+      '<div class="star-row" id="pax-star-row" data-val="5">' +
+      [1, 2, 3, 4, 5].map(function(n) {
+        return '<button class="star-btn active" onclick="setRatingStars(' + n + ')">' + svgIcon('star', 30) + '</button>';
+      }).join('') +
+      '</div></div>' +
+      '<div class="form-group" style="margin-top:10px;"><label class="form-label">Ulasan Perjalanan</label>' +
+      '<textarea id="pax-rate-ulasan" class="form-textarea" rows="2" placeholder="Ceritakan pengalaman perjalanan Anda..."></textarea></div>' +
+      '<div class="form-group"><label class="form-label">Tip Tambahan untuk Driver (Opsional)</label>' +
+      '<select id="pax-rate-tip" class="form-select"><option value="0">Tanpa Tip</option><option value="5000">Rp 5.000</option><option value="10000">Rp 10.000</option><option value="20000">Rp 20.000</option></select></div>' +
+      (ordR.metodeBayar !== 'TUNAI' && ordR.statusBayar !== 'LUNAS' ? '<button class="btn btn-amber btn-block" style="margin-bottom:8px;" onclick="openPaymentActionModal(\'' + escHtml(ordR.orderId) + '\')">Selesaikan Pembayaran ' + escHtml(ordR.metodeBayar) + '</button>' : '') +
+      '<div style="display:flex;gap:8px;">' +
+      '<button class="btn btn-primary" style="flex:1;" onclick="submitDriverRating(\'' + escHtml(ordR.orderId) + '\')">Kirim Penilaian</button>' +
+      '<button class="btn btn-secondary" onclick="openReceiptModal(\'' + escHtml(ordR.orderId) + '\')">Bukti Bayar</button>' +
+      '</div>';
+  }
+}
+
+function openPickLocationStep() {
+  PaxState.step = 'PICK_LOC';
+  PaxState.selectingTarget = 'TUJUAN';
+  renderPaxBottomSheet();
+  refreshPassengerMapMarkers();
+}
+
+function quickSelectDest(type) {
+  var u = AppState.user;
+  var loc = type === 'RUMAH' ? u.alamatRumah : u.alamatKantor;
+  if (!loc) return;
+  PaxState.tujuan = loc;
+  proceedToServiceChoice();
+}
+
+function quickSelectFav(idx) {
+  var favs = AppState.user.lokasiFavorit || [];
+  if (!favs[idx]) return;
+  PaxState.tujuan = favs[idx];
+  proceedToServiceChoice();
+}
+
+function runPlaceSearch(q, target) {
+  PaxState.selectingTarget = target;
+  apiCall('searchPlaces', { query: q }).then(function(list) {
+    var box = document.getElementById('pax-place-results');
+    if (!box) return;
+    if (!list || list.length === 0) {
+      box.innerHTML = '<div style="font-size:12px;color:var(--slate-500);padding:6px;">Tidak ditemukan. Klik peta langsung untuk menandai titik.</div>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      html += '<div style="padding:8px 10px;border-bottom:1px solid var(--slate-100);cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;" ' +
+        'onclick="pickPlaceFromList(' + item.lat + ',' + item.lng + ',\'' + escHtml(item.label).replace(/'/g, '') + '\')">' +
+        '<span style="font-size:12.5px;">' + escHtml(item.label) + '</span>' +
+        '<span class="badge badge-slate">' + escHtml(item.tag) + '</span></div>';
+    }
+    box.innerHTML = html;
+  }).catch(function() {});
+}
+
+function pickPlaceFromList(lat, lng, label) {
+  applyPickedCoordinate(lat, lng, label);
+  apiCall('updateSavedLocation', { type: 'RIWAYAT_ADD', location: { label: label, lat: lat, lng: lng } }).then(function(u) { AppState.user = u; }).catch(function() {});
+}
+
+function applyPickedCoordinate(lat, lng, label) {
+  if (PaxState.selectingTarget === 'PICKUP') {
+    PaxState.pickup = { label: label, lat: lat, lng: lng };
+  } else if (PaxState.selectingTarget === 'STOP') {
+    PaxState.stops.push({ label: label, lat: lat, lng: lng });
+    PaxState.selectingTarget = 'TUJUAN';
+  } else {
+    PaxState.tujuan = { label: label, lat: lat, lng: lng };
+  }
+  if (PaxState.map) PaxState.map.setView([lat, lng], 14);
+  renderPaxBottomSheet();
+  refreshPassengerMapMarkers();
+}
+
+function proceedToServiceChoice() {
+  if (!PaxState.tujuan) { showToast('Tentukan lokasi tujuan terlebih dahulu.', 'warn'); return; }
+  showToast('Menghitung jarak, wilayah & tarif...', '');
+  apiCall('estimateTrip', {
+    pickupLat: PaxState.pickup.lat,
+    pickupLng: PaxState.pickup.lng,
+    tujuanLat: PaxState.tujuan.lat,
+    tujuanLng: PaxState.tujuan.lng,
+    jumlahDewasa: PaxState.jumlahDewasa,
+    titikSinggah: PaxState.stops,
+    kodePromo: PaxState.kodePromo
+  }).then(function(est) {
+    PaxState.estimate = est;
+    PaxState.step = 'CHOOSE_SERVICE';
+    renderPaxBottomSheet();
+    refreshPassengerMapMarkers();
+  }).catch(function(err) { showToast(err.message, 'error'); });
+}
+
+function changeAdultCount(delta) {
+  PaxState.jumlahDewasa = Math.max(1, Math.min(12, PaxState.jumlahDewasa + delta));
+  proceedToServiceChoice();
+}
+
+function selectPaxService(srvId) {
+  PaxState.selectedServiceId = srvId;
+  renderPaxBottomSheet();
+}
+
+function applyPaxPromo() {
+  PaxState.kodePromo = document.getElementById('pax-promo-input').value.trim();
+  proceedToServiceChoice();
+}
+
+function openFareBreakdownModal() {
+  var est = PaxState.estimate;
+  if (!est) return;
+  var opt = est.serviceOptions.find(function(o) { return o.serviceId === PaxState.selectedServiceId; });
+  if (!opt) return;
+  var f = opt.fare;
+  openModal(
+    '<h3 style="margin:0 0 12px;">Rincian Biaya (' + escHtml(opt.namaLayanan) + ')</h3>' +
+    '<div class="card">' +
+    '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span>Tarif Dasar</span><strong>' + formatRp(f.tarifDasar) + '</strong></div>' +
+    '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span>Biaya Jarak (' + est.jarakKm + ' km)</span><strong>' + formatRp(f.biayaJarak) + '</strong></div>' +
+    '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span>Biaya Waktu (' + est.durasiMenit + ' mnt)</span><strong>' + formatRp(f.biayaWaktu) + '</strong></div>' +
+    '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span>Biaya Tambahan / Singgah</span><strong>' + formatRp(f.biayaTambahan) + '</strong></div>' +
+    (f.biayaPenumpangTambahan ? '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span>Biaya Penumpang (' + (f.jumlahDewasa || PaxState.jumlahDewasa) + ' orang)</span><strong>' + formatRp(f.biayaPenumpangTambahan) + '</strong></div>' : '') +
+    (f.biayaLuarWilayah ? '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span>Penyesuaian Luar Area</span><strong>' + formatRp(f.biayaLuarWilayah) + '</strong></div>' : '') +
+    (f.biayaWaktuSibuk ? '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><span>Tarif Jam Sibuk</span><strong>' + formatRp(f.biayaWaktuSibuk) + '</strong></div>' : '') +
+    (f.diskonNominal ? '<div style="display:flex;justify-content:space-between;margin-bottom:6px;color:var(--green-700);"><span>Diskon Promo (' + escHtml(f.kodePromo) + ')</span><strong>-' + formatRp(f.diskonNominal) + '</strong></div>' : '') +
+    '<hr style="border:none;border-top:1px solid var(--slate-200);margin:8px 0;">' +
+    '<div style="display:flex;justify-content:space-between;font-size:16px;"><strong>Total Tarif</strong><strong style="color:var(--green-700);">' + formatRp(f.totalTarif) + '</strong></div>' +
+    '</div><button class="btn btn-primary btn-block" onclick="closeModal()">Mengerti</button>'
+  );
+}
+
+function confirmAndCreateOrder() {
+  showToast('Membuat pesanan...', '');
+  apiCall('createOrder', {
+    pickupAlamat: PaxState.pickup.label,
+    pickupLat: PaxState.pickup.lat,
+    pickupLng: PaxState.pickup.lng,
+    tujuanAlamat: PaxState.tujuan.label,
+    tujuanLat: PaxState.tujuan.lat,
+    tujuanLng: PaxState.tujuan.lng,
+    titikSinggah: PaxState.stops,
+    serviceId: PaxState.selectedServiceId,
+    jumlahDewasa: PaxState.jumlahDewasa,
+    kodePromo: PaxState.kodePromo,
+    metodeBayar: PaxState.metodeBayar
+  }).then(function(detail) {
+    PaxState.activeDetail = detail;
+    PaxState.lastSeenStatus = detail.order.statusOrder;
+    PaxState.step = 'ACTIVE_TRIP';
+    PaxState.stops = [];
+    showToast('Pesanan ' + detail.order.orderId + ' dibuat!', 'success');
+    renderPaxBottomSheet();
+    refreshPassengerMapMarkers();
+  }).catch(function(err) { showToast(err.message, 'error'); });
+}
+
+function openCancelReasonsModal(orderId) {
+  var reasons = [
+    'Menunggu terlalu lama',
+    'Driver terlalu jauh',
+    'Salah titik penjemputan / tujuan',
+    'Berubah pikiran / tidak jadi berangkat',
+    'Driver meminta pembatalan',
+    'Lainnya'
+  ];
+  var html = '<h3 style="margin:0 0 10px;">Batalkan Pesanan</h3><p style="font-size:12.5px;color:var(--slate-500);margin-top:0;">Pilih alasan pembatalan pesanan:</p>';
+  for (var i = 0; i < reasons.length; i++) {
+    html += '<label style="display:flex;align-items:center;gap:10px;padding:10px;border:1px solid var(--slate-200);border-radius:10px;margin-bottom:6px;cursor:pointer;">' +
+      '<input type="radio" name="cancel-reason" value="' + escHtml(reasons[i]) + '" ' + (i === 0 ? 'checked' : '') + '>' +
+      '<span style="font-size:13px;">' + escHtml(reasons[i]) + '</span></label>';
+  }
+  html += '<div style="display:flex;gap:8px;margin-top:12px;">' +
+    '<button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Kembali</button>' +
+    '<button class="btn btn-danger" style="flex:1;" onclick="submitPaxCancel(\'' + escHtml(orderId) + '\')">Konfirmasi Batal</button></div>';
+  openModal(html);
+}
+
+function submitPaxCancel(orderId) {
+  var sel = document.querySelector('input[name="cancel-reason"]:checked');
+  var reason = sel ? sel.value : 'Dibatalkan penumpang';
+  apiCall('cancelOrder', { orderId: orderId, alasan: reason }).then(function() {
+    closeModal();
+    PaxState.step = 'IDLE';
+    PaxState.activeDetail = null;
+    PaxState.estimate = null;
+    showToast('Pesanan dibatalkan.', 'warn');
+    renderPaxBottomSheet();
+    refreshPassengerMapMarkers();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openChangeDestinationModal(orderId) {
+  openModal(
+    '<h3 style="margin:0 0 10px;">Ubah Lokasi Tujuan</h3>' +
+    '<div class="form-group"><label class="form-label">Pilih Landmark Halmahera Timur</label>' +
+    '<select id="chg-dest-preset" class="form-select" onchange="fillChgDest(this.value)">' +
+    '<option value="">-- Pilih cepat atau ketik manual --</option>' +
+    '<option value="0.7069,128.2886,Kota Maba">Kota Maba</option>' +
+    '<option value="0.8753,128.2869,Pelabuhan Buli">Pelabuhan Buli</option>' +
+    '<option value="1.1244,128.1497,Terminal Subaim">Terminal Subaim</option>' +
+    '</select></div>' +
+    '<div class="form-group"><label class="form-label">Alamat Tujuan Baru</label><input id="chg-dest-addr" class="form-input"></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Lat</label><input id="chg-dest-lat" class="form-input" type="number" step="any"></div>' +
+    '<div class="form-group"><label class="form-label">Lng</label><input id="chg-dest-lng" class="form-input" type="number" step="any"></div></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="submitChangeDest(\'' + escHtml(orderId) + '\')">Simpan & Hitung Ulang</button></div>'
+  );
+}
+
+function fillChgDest(val) {
+  if (!val) return;
+  var p = val.split(',');
+  document.getElementById('chg-dest-lat').value = p[0];
+  document.getElementById('chg-dest-lng').value = p[1];
+  document.getElementById('chg-dest-addr').value = p[2];
+}
+
+function submitChangeDest(orderId) {
+  apiCall('updateOrderDestination', {
+    orderId: orderId,
+    tujuanAlamat: document.getElementById('chg-dest-addr').value,
+    tujuanLat: Number(document.getElementById('chg-dest-lat').value),
+    tujuanLng: Number(document.getElementById('chg-dest-lng').value)
+  }).then(function(det) {
+    closeModal();
+    PaxState.activeDetail = det;
+    PaxState.tujuan = { label: det.order.tujuanAlamat, lat: det.order.tujuanLat, lng: det.order.tujuanLng };
+    showToast('Tujuan diperbarui. Tarif baru: ' + formatRp(det.order.totalTarif), 'success');
+    renderPaxBottomSheet();
+    refreshPassengerMapMarkers();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openOrderChatModal(orderId) {
+  apiCall('getOrderChats', { orderId: orderId }).then(function(chats) {
+    var html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+      '<h3 style="margin:0;">Chat Pesanan ' + escHtml(orderId) + '</h3>' +
+      '<button class="btn btn-sm btn-secondary" onclick="closeModal()">Tutup</button></div>' +
+      '<div class="chat-list" id="modal-chat-list" style="max-height:280px;overflow-y:auto;background:var(--slate-50);padding:10px;border-radius:12px;">';
+    for (var i = 0; i < chats.length; i++) {
+      var isMe = chats[i].senderId === AppState.user.userId;
+      html += '<div class="chat-bubble ' + (isMe ? 'me' : 'other') + '">' +
+        '<div style="font-size:12.5px;">' + escHtml(chats[i].pesan) + '</div>' +
+        '<div style="font-size:10px;opacity:0.7;margin-top:3px;">' + escHtml(formatTimeShort(chats[i].timestamp)) + '</div></div>';
+    }
+    html += '</div><div style="display:flex;gap:6px;margin-top:10px;">' +
+      '<input id="chat-msg-input" class="form-input" placeholder="Ketik pesan...">' +
+      '<button class="btn btn-primary" onclick="sendOrderChatMsg(\'' + escHtml(orderId) + '\')">Kirim</button></div>';
+    openModal(html);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function sendOrderChatMsg(orderId) {
+  var inp = document.getElementById('chat-msg-input');
+  var msg = inp ? inp.value.trim() : '';
+  if (!msg) return;
+  apiCall('sendOrderChat', { orderId: orderId, pesan: msg }).then(function() {
+    openOrderChatModal(orderId);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function shareTripInfo(orderId, shareToken) {
+  var url = window.location.href.split('?')[0] + '?track=' + shareToken;
+  var text = 'Pantau perjalanan PIGI HALTIM saya (' + orderId + '): ' + url;
+  if (navigator.clipboard) navigator.clipboard.writeText(text).catch(function() {});
+  openModal(
+    '<h3 style="margin:0 0 10px;">Bagikan Informasi Perjalanan</h3>' +
+    '<p style="font-size:12.5px;">Salin atau kirim tautan pelacakan perjalanan ini ke keluarga/kerabat:</p>' +
+    '<textarea class="form-textarea" rows="3" readonly>' + escHtml(text) + '</textarea>' +
+    '<div style="display:flex;gap:8px;margin-top:10px;">' +
+    '<a class="btn btn-primary" style="flex:1;" target="_blank" href="https://wa.me/?text=' + encodeURIComponent(text) + '">Kirim via WhatsApp</a>' +
+    '<button class="btn btn-secondary" onclick="closeModal()">Tutup</button></div>'
+  );
+}
+
+function openSosModal(orderId) {
+  var kd = AppState.user.kontakDarurat || {};
+  var emPhone = (AppState.bootstrap && AppState.bootstrap.emergencyPhone) ? AppState.bootstrap.emergencyPhone : '110';
+  openModal(
+    '<h3 style="margin:0 0 8px;color:var(--red-600);">Pusat Bantuan & Darurat (SOS)</h3>' +
+    '<p style="font-size:12.5px;">Tekan tombol di bawah untuk mengirim sinyal SOS ke Admin Pusat Layanan PIGI HALTIM.</p>' +
+    '<input id="sos-note" class="form-input" placeholder="Catatan kondisi darurat (opsional)" style="margin-bottom:10px;">' +
+    '<button class="btn btn-danger btn-block" style="margin-bottom:10px;" onclick="triggerSosNow(\'' + escHtml(orderId) + '\')">KIRIM SINYAL DARURAT SEKARANG</button>' +
+    '<div class="card"><strong>Kontak Darurat Terdaftar:</strong><br>' +
+    (kd.hp ? (escHtml(kd.nama) + ' (' + escHtml(kd.hp) + ') <a class="btn btn-sm btn-outline" href="tel:' + escHtml(kd.hp) + '">Telepon</a>') : 'Belum diatur di profil') +
+    '<hr style="border:none;border-top:1px solid var(--slate-200);margin:8px 0;">' +
+    '<strong>Polisi / Posko Darurat:</strong> ' + escHtml(emPhone) + ' <a class="btn btn-sm btn-danger" href="tel:' + escHtml(emPhone) + '">Panggil</a></div>' +
+    '<button class="btn btn-secondary btn-block" onclick="closeModal()">Tutup</button>'
+  );
+}
+
+function triggerSosNow(orderId) {
+  var note = document.getElementById('sos-note').value;
+  apiCall('triggerSos', { orderId: orderId, catatan: note }).then(function() {
+    showToast('Sinyal SOS telah dikirim ke Admin Pusat Layanan!', 'error');
+    closeModal();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openPaymentActionModal(orderId) {
+  var pub = AppState.bootstrap || {};
+  openModal(
+    '<h3 style="margin:0 0 10px;">Pembayaran Pesanan ' + escHtml(orderId) + '</h3>' +
+    '<div class="form-group"><label class="form-label">Metode</label>' +
+    '<select id="pay-mod-method" class="form-select"><option value="QRIS">QRIS (' + escHtml(pub.qrisMerchantName || 'PIGI HALTIM') + ')</option>' +
+    (pub.paymentGatewayEnabled ? '<option value="PAYMENT_GATEWAY">Payment Gateway</option>' : '') + '</select></div>' +
+    (pub.qrisStaticUrl ? '<div style="text-align:center;margin-bottom:10px;"><img src="' + escHtml(pub.qrisStaticUrl) + '" style="max-width:200px;border-radius:12px;border:1px solid var(--slate-200);"></div>' : '<div class="card" style="font-size:12px;">Scan QRIS resmi PIGI HALTIM / transfer sesuai nominal, lalu unggah bukti bayar di bawah.</div>') +
+    '<div class="form-group"><label class="form-label">Unggah Bukti Pembayaran QRIS</label>' +
+    '<input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'PAY_PROOF\',\'pay-proof-url\',null,false)">' +
+    '<input type="hidden" id="pay-proof-url"></div>' +
+    '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" style="flex:1;" onclick="closeModal()">Batal</button>' +
+    '<button class="btn btn-primary" style="flex:1;" onclick="submitPaxPaymentProof(\'' + escHtml(orderId) + '\')">Konfirmasi Pembayaran</button></div>'
+  );
+}
+
+function submitPaxPaymentProof(orderId) {
+  var metode = document.getElementById('pay-mod-method').value;
+  var url = document.getElementById('pay-proof-url').value;
+  if (metode === 'QRIS' && !url) { showToast('Mohon unggah foto bukti pembayaran QRIS terlebih dahulu.', 'warn'); return; }
+  apiCall('submitPaymentProof', { orderId: orderId, metodeBayar: metode, buktiBayarUrl: url }).then(function(det) {
+    PaxState.activeDetail = det;
+    closeModal();
+    showToast('Pembayaran dikirim! Status: ' + det.order.statusBayar, 'success');
+    renderPaxBottomSheet();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openReceiptModal(orderId) {
+  apiCall('getOrderDetail', { orderId: orderId }).then(function(det) {
+    var o = det.order;
+    openModal(
+      '<div style="text-align:center;margin-bottom:10px;"><h3 style="margin:0;">Bukti Pembayaran PIGI HALTIM</h3>' +
+      '<span class="badge badge-green">' + escHtml(o.orderId) + '</span></div>' +
+      '<div class="card" style="font-size:12.5px;">' +
+      '<div><strong>Tanggal:</strong> ' + escHtml(formatTimeShort(o.createdAt)) + '</div>' +
+      '<div><strong>Jemput:</strong> ' + escHtml(o.pickupAlamat) + '</div>' +
+      '<div><strong>Tujuan:</strong> ' + escHtml(o.tujuanAlamat) + '</div>' +
+      '<div><strong>Jarak / Penumpang:</strong> ' + o.jarakKm + ' km &bull; ' + o.jumlahDewasa + ' dewasa</div>' +
+      '<div><strong>Metode / Status Bayar:</strong> ' + escHtml(o.metodeBayar) + ' (' + escHtml(o.statusBayar) + ')</div>' +
+      '<hr style="border:none;border-top:1px dashed var(--slate-300);margin:8px 0;">' +
+      '<div style="display:flex;justify-content:space-between;font-size:15px;"><strong>Total Bayar</strong><strong>' + formatRp(o.totalTarif + o.tipDriver) + '</strong></div>' +
+      '</div><div class="no-print" style="display:flex;gap:8px;"><button class="btn btn-primary" style="flex:1;" onclick="window.print()">Cetak / PDF</button>' +
+      '<button class="btn btn-secondary" onclick="closeModal()">Tutup</button></div>'
+    );
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function setRatingStars(val) {
+  var row = document.getElementById('pax-star-row');
+  row.setAttribute('data-val', val);
+  var btns = row.querySelectorAll('.star-btn');
+  for (var i = 0; i < btns.length; i++) {
+    btns[i].classList.toggle('active', i < val);
+  }
+}
+
+function submitDriverRating(orderId) {
+  var val = Number(document.getElementById('pax-star-row').getAttribute('data-val') || 5);
+  var ulasan = document.getElementById('pax-rate-ulasan').value;
+  var tip = Number(document.getElementById('pax-rate-tip').value || 0);
+  apiCall('rateDriver', { orderId: orderId, rating: val, ulasan: ulasan, tipDriver: tip }).then(function() {
+    showToast('Terima kasih atas penilaian Anda!', 'success');
+    PaxState.step = 'IDLE';
+    PaxState.activeDetail = null;
+    PaxState.estimate = null;
+    renderPaxBottomSheet();
+    refreshPassengerMapMarkers();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+// --- DRAWER & SUBPAGES PENUMPANG ---
+function openPaxDrawer() {
+  var d = document.getElementById('pax-drawer');
+  var u = AppState.user;
+  d.innerHTML =
+    '<div class="drawer-panel">' +
+    '<div class="drawer-header">' +
+    '<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.2);">' +
+    '<img class="header-crest-md" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo Kab. Halmahera Timur">' +
+    '<strong style="font-size:13px;letter-spacing:0.3px;">PIGI HALTIM</strong></div>' +
+    '<div style="display:flex;align-items:center;gap:12px;">' +
+    (u.fotoProfilUrl ? '<img class="avatar-img" src="' + escHtml(u.fotoProfilUrl) + '">' : '<div class="avatar-img">' + escHtml(u.namaLengkap.charAt(0)) + '</div>') +
+    '<div><div style="font-weight:800;font-size:15px;">' + escHtml(u.namaLengkap) + '</div>' +
+    '<div style="font-size:12px;opacity:0.9;">' + escHtml(u.nomorHP) + '</div></div></div></div>' +
+    '<button class="drawer-menu-item" onclick="closePaxDrawer();openPaxHistorySubpage()">Riwayat Perjalanan</button>' +
+    '<button class="drawer-menu-item" onclick="closePaxDrawer();openPaxTransactionsSubpage()">Riwayat Transaksi</button>' +
+    '<button class="drawer-menu-item" onclick="closePaxDrawer();openPaxSavedLocations()">Alamat Rumah, Kantor & Favorit</button>' +
+    '<button class="drawer-menu-item" onclick="closePaxDrawer();openPaxPromosSubpage()">Voucher & Promo</button>' +
+    '<button class="drawer-menu-item" onclick="closePaxDrawer();openPaxHelpComplaintsSubpage()">Pusat Bantuan & Pengaduan</button>' +
+    '<button class="drawer-menu-item" onclick="closePaxDrawer();openPaxProfileSubpage()">Pengaturan Profil & Keamanan</button>' +
+    '<button class="drawer-menu-item" style="color:var(--red-600);" onclick="logoutAccount()">Keluar Akun</button>' +
+    '</div>';
+  d.classList.remove('hidden');
+}
+
+function closePaxDrawer() { document.getElementById('pax-drawer').classList.add('hidden'); }
+function closePaxSubpage() { document.getElementById('pax-subpage').classList.add('hidden'); }
+function showPaxSubpage(title, bodyHtml) {
+  var wrap = document.getElementById('pax-subpage');
+  wrap.innerHTML =
+    '<div class="subpage-card">' +
+    '<div class="subpage-header"><button class="btn btn-sm" style="background:rgba(255,255,255,0.2);color:#fff;" onclick="closePaxSubpage()">' + svgIcon('back', 16) + '</button>' +
+    '<div style="display:flex;align-items:center;gap:8px;"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><strong>' + escHtml(title) + '</strong></div><span></span></div>' +
+    '<div class="subpage-body">' + bodyHtml + '</div></div>';
+  wrap.classList.remove('hidden');
+}
+
+function openPaxHistorySubpage(forceRefresh) {
+  if (!forceRefresh && AppState.cache.paxHistory) {
+    renderPaxHistoryHtml(AppState.cache.paxHistory);
+    return;
+  }
+  apiCall('getOrderHistory', { limit: 30 }).then(function(res) {
+    AppState.cache.paxHistory = res;
+    renderPaxHistoryHtml(res);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function renderPaxHistoryHtml(res) {
+  var items = res.items || [];
+  var html = '<div style="display:flex;gap:6px;margin-bottom:10px;">' +
+    '<input id="pax-hist-search" class="form-input" placeholder="Cari tujuan / ID order...">' +
+    '<button class="btn btn-sm btn-primary" onclick="searchPaxHistory()">Cari</button>' +
+    '<button class="btn btn-sm btn-outline" onclick="openPaxHistorySubpage(true)">' + svgIcon('refresh', 14) + '</button></div>';
+  if (items.length === 0) html += '<div class="card">Belum ada riwayat perjalanan.</div>';
+  for (var i = 0; i < items.length; i++) {
+    var o = items[i];
+    html += '<div class="card"><div style="display:flex;justify-content:space-between;"><strong>' + escHtml(o.orderId) + '</strong>' +
+      '<span class="badge ' + (o.statusOrder === 'SELESAI' ? 'badge-green' : 'badge-slate') + '">' + escHtml(o.statusOrder) + '</span></div>' +
+      '<div style="font-size:12px;margin-top:6px;">' + escHtml(o.pickupAlamat) + ' &rarr; ' + escHtml(o.tujuanAlamat) + '</div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">' +
+      '<strong>' + formatRp(o.totalTarif) + ' (' + escHtml(o.metodeBayar) + ')</strong>' +
+      '<button class="btn btn-sm btn-outline" onclick="openReceiptModal(\'' + escHtml(o.orderId) + '\')">Bukti Bayar</button></div></div>';
+  }
+  showPaxSubpage('Riwayat Perjalanan', html);
+}
+
+function searchPaxHistory() {
+  var q = document.getElementById('pax-hist-search').value;
+  apiCall('getOrderHistory', { search: q, limit: 30 }).then(function(res) {
+    AppState.cache.paxHistory = res;
+    renderPaxHistoryHtml(res);
+  });
+}
+
+function openPaxTransactionsSubpage(forceRefresh) {
+  if (!forceRefresh && AppState.cache.paxTrx) {
+    renderPaxTrxHtml(AppState.cache.paxTrx);
+    return;
+  }
+  apiCall('getUserTransactions', { limit: 30 }).then(function(res) {
+    AppState.cache.paxTrx = res;
+    renderPaxTrxHtml(res);
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function renderPaxTrxHtml(res) {
+  var items = res.items || [];
+  var html = '<div style="display:flex;justify-content:flex-end;margin-bottom:8px;"><button class="btn btn-sm btn-outline" onclick="openPaxTransactionsSubpage(true)">Refresh Data</button></div>';
+  if (items.length === 0) html += '<div class="card">Belum ada transaksi.</div>';
+  for (var i = 0; i < items.length; i++) {
+    var t = items[i];
+    html += '<div class="card"><div style="display:flex;justify-content:space-between;"><strong>' + escHtml(t.trxId) + '</strong>' +
+      '<strong>' + formatRp(t.nominal) + '</strong></div>' +
+      '<div style="font-size:12px;color:var(--slate-500);">' + escHtml(t.jenisTrx) + ' &bull; ' + escHtml(t.metode) + ' &bull; ' + escHtml(formatTimeShort(t.createdAt)) + '</div>' +
+      '<div style="font-size:12px;margin-top:4px;">' + escHtml(t.keterangan) + '</div></div>';
+  }
+  showPaxSubpage('Riwayat Transaksi', html);
+}
+
+function openPaxSavedLocations() {
+  var u = AppState.user;
+  var favs = u.lokasiFavorit || [];
+  var favHtml = '';
+  for (var i = 0; i < favs.length; i++) {
+    favHtml += '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--slate-100);">' +
+      '<span style="font-size:12.5px;">' + escHtml(favs[i].label) + '</span>' +
+      '<button class="btn btn-sm btn-danger" onclick="delSavedFav(' + i + ')">Hapus</button></div>';
+  }
+  showPaxSubpage('Lokasi Tersimpan',
+    '<div class="card"><h4 style="margin:0 0 8px;">Alamat Rumah & Kantor</h4>' +
+    '<div class="form-group"><label class="form-label">Alamat Rumah (saat ini: ' + escHtml(u.alamatRumah && u.alamatRumah.label ? u.alamatRumah.label : '-') + ')</label>' +
+    '<input id="loc-home-lbl" class="form-input" placeholder="Nama alamat rumah" value="' + escHtml(u.alamatRumah && u.alamatRumah.label ? u.alamatRumah.label : '') + '">' +
+    '<button class="btn btn-sm btn-primary" style="margin-top:6px;" onclick="saveSpecialLoc(\'RUMAH\')">Simpan Rumah (Gunakan Pin Jemput Peta)</button></div>' +
+    '<div class="form-group"><label class="form-label">Alamat Kantor (saat ini: ' + escHtml(u.alamatKantor && u.alamatKantor.label ? u.alamatKantor.label : '-') + ')</label>' +
+    '<input id="loc-office-lbl" class="form-input" placeholder="Nama alamat kantor" value="' + escHtml(u.alamatKantor && u.alamatKantor.label ? u.alamatKantor.label : '') + '">' +
+    '<button class="btn btn-sm btn-primary" style="margin-top:6px;" onclick="saveSpecialLoc(\'KANTOR\')">Simpan Kantor (Gunakan Pin Jemput Peta)</button></div></div>' +
+    '<div class="card"><h4 style="margin:0 0 8px;">Lokasi Favorit</h4>' + favHtml +
+    '<div style="display:flex;gap:6px;margin-top:10px;"><input id="loc-fav-lbl" class="form-input" placeholder="Nama lokasi favorit baru">' +
+    '<button class="btn btn-sm btn-outline" onclick="saveSpecialLoc(\'FAVORIT_ADD\')">+ Favorit</button></div></div>'
+  );
+}
+
+function saveSpecialLoc(type) {
+  var lbl = type === 'RUMAH' ? document.getElementById('loc-home-lbl').value : (type === 'KANTOR' ? document.getElementById('loc-office-lbl').value : document.getElementById('loc-fav-lbl').value);
+  if (!lbl) { showToast('Nama lokasi wajib diisi.', 'warn'); return; }
+  apiCall('updateSavedLocation', { type: type, location: { label: lbl, lat: PaxState.pickup.lat, lng: PaxState.pickup.lng } }).then(function(u) {
+    AppState.user = u;
+    showToast('Lokasi tersimpan!', 'success');
+    openPaxSavedLocations();
+    renderPaxBottomSheet();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function delSavedFav(idx) {
+  apiCall('updateSavedLocation', { type: 'FAVORIT_DEL', index: idx }).then(function(u) {
+    AppState.user = u;
+    openPaxSavedLocations();
+  });
+}
+
+function openPaxPromosSubpage() {
+  var vs = (AppState.bootstrap && AppState.bootstrap.vouchers) ? AppState.bootstrap.vouchers : [];
+  var html = '';
+  if (vs.length === 0) html = '<div class="card">Belum ada voucher promo aktif saat ini.</div>';
+  for (var i = 0; i < vs.length; i++) {
+    var v = vs[i];
+    html += '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;">' +
+      '<strong>' + escHtml(v.judul) + '</strong><span class="badge badge-green">' + escHtml(v.kodeVoucher) + '</span></div>' +
+      '<p style="font-size:12px;color:var(--slate-700);margin:6px 0;">' + escHtml(v.konten) + '</p>' +
+      '<button class="btn btn-sm btn-outline" onclick="PaxState.kodePromo=\'' + escHtml(v.kodeVoucher) + '\';closePaxSubpage();showToast(\'Kode promo dipilih!\',\'success\');">Gunakan Kode Ini</button></div>';
+  }
+  showPaxSubpage('Voucher & Promo', html);
+}
+
+function openPaxHelpComplaintsSubpage() {
+  apiCall('getUserComplaints', {}).then(function(list) {
+    var pub = AppState.bootstrap || {};
+    var cmpHtml = '';
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      cmpHtml += '<div class="card"><div style="display:flex;justify-content:space-between;"><strong>' + escHtml(c.complaintId) + ' - ' + escHtml(c.judul) + '</strong>' +
+        '<span class="badge badge-amber">' + escHtml(c.status) + '</span></div>' +
+        '<p style="font-size:12px;margin:4px 0;">' + escHtml(c.deskripsi) + '</p>' +
+        (c.balasan ? '<div style="font-size:12px;background:var(--green-50);padding:6px 8px;border-radius:8px;"><strong>Balasan CS:</strong> ' + escHtml(c.balasan) + '</div>' : '') + '</div>';
+    }
+    showPaxSubpage('Pusat Bantuan & Pengaduan',
+      '<div class="card"><h4 style="margin:0 0 6px;">Pusat Bantuan Pelanggan</h4>' +
+      '<p style="font-size:12px;margin:0 0 8px;">Butuh bantuan cepat? Hubungi CS PIGI HALTIM melalui WhatsApp atau ajukan pengaduan resmi.</p>' +
+      '<a class="btn btn-sm btn-primary" target="_blank" href="https://wa.me/' + escHtml(pub.csWhatsappIntl || toWaIntlClient(pub.csWhatsapp || '081270202911')) + '">Hubungi WhatsApp CS (' + escHtml(pub.csWhatsapp || '081270202911') + ')</a></div>' +
+      '<div class="card"><h4 style="margin:0 0 8px;">Kirim Pengaduan Baru</h4>' +
+      '<div class="form-group"><label class="form-label">Kategori</label><select id="cmp-kat" class="form-select"><option>Pelayanan Driver</option><option>Tarif & Pembayaran</option><option>Barang Tertinggal</option><option>Aplikasi / Teknis</option></select></div>' +
+      '<div class="form-group"><label class="form-label">ID Order (Opsional)</label><input id="cmp-ord" class="form-input" placeholder="ORD-..."></div>' +
+      '<div class="form-group"><label class="form-label">Judul Pengaduan</label><input id="cmp-jdl" class="form-input"></div>' +
+      '<div class="form-group"><label class="form-label">Deskripsi Lengkap</label><textarea id="cmp-desc" class="form-textarea" rows="3"></textarea></div>' +
+      '<div class="form-group"><label class="form-label">Unggah Bukti (Opsional)</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'CMP_PAX\',\'cmp-bukti-url\',null,false)"><input type="hidden" id="cmp-bukti-url"></div>' +
+      '<button class="btn btn-primary btn-block" onclick="submitUserComplaint()">Kirim Pengaduan</button></div>' +
+      '<h4 style="margin:12px 0 8px;">Riwayat Pengaduan Anda</h4>' + (cmpHtml || '<div class="card">Belum ada pengaduan.</div>')
+    );
+  });
+}
+
+function submitUserComplaint() {
+  apiCall('submitComplaint', {
+    kategori: document.getElementById('cmp-kat').value,
+    orderId: document.getElementById('cmp-ord').value.trim(),
+    judul: document.getElementById('cmp-jdl').value.trim(),
+    deskripsi: document.getElementById('cmp-desc').value.trim(),
+    buktiUrl: document.getElementById('cmp-bukti-url').value
+  }).then(function(res) {
+    showToast('Pengaduan ' + res.complaintId + ' terkirim!', 'success');
+    if (AppState.user.role === 'DRIVER') openDriverHelpSubpage();
+    else openPaxHelpComplaintsSubpage();
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function openPaxProfileSubpage() {
+  var u = AppState.user;
+  var kd = u.kontakDarurat || {};
+  showPaxSubpage('Pengaturan Profil & Keamanan',
+    '<div class="card"><h4 style="margin:0 0 8px;">Profil Penumpang</h4>' +
+    '<div class="form-group"><label class="form-label">Ganti Foto Profil</label><input type="file" accept="image/*" class="form-input" onchange="handleUploadInput(this,\'PROF_PAX\',\'prof-foto-url\',null,false)"><input type="hidden" id="prof-foto-url" value="' + escHtml(u.fotoProfilUrl) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Nama Lengkap</label><input id="prof-nama" class="form-input" value="' + escHtml(u.namaLengkap) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Nomor HP</label><input id="prof-hp" class="form-input" value="' + escHtml(u.nomorHP) + '"></div>' +
+    '<div class="form-group"><label class="form-label">Email</label><input id="prof-email" class="form-input" value="' + escHtml(u.email) + '"></div>' +
+    '<div class="form-grid-2"><div class="form-group"><label class="form-label">Nama Kontak Darurat</label><input id="prof-kd-nama" class="form-input" value="' + escHtml(kd.nama || '') + '"></div>' +
+    '<div class="form-group"><label class="form-label">HP Kontak Darurat</label><input id="prof-kd-hp" class="form-input" value="' + escHtml(kd.hp || '') + '"></div></div>' +
+    '<button class="btn btn-primary btn-block" onclick="savePaxProfile()">Simpan Perubahan Profil</button></div>' +
+    '<div class="card"><h4 style="margin:0 0 8px;">Keamanan Akun (Ganti PIN)</h4>' +
+    '<div class="form-group"><label class="form-label">PIN Lama</label><input id="sec-old-pin" type="password" class="form-input"></div>' +
+    '<div class="form-group"><label class="form-label">PIN Baru</label><input id="sec-new-pin" type="password" class="form-input"></div>' +
+    '<button class="btn btn-outline btn-block" onclick="saveSecurityPin()">Perbarui PIN Keamanan</button></div>'
+  );
+}
+
+function savePaxProfile() {
+  apiCall('updateProfile', {
+    namaLengkap: document.getElementById('prof-nama').value,
+    nomorHP: document.getElementById('prof-hp').value,
+    email: document.getElementById('prof-email').value,
+    fotoProfilUrl: document.getElementById('prof-foto-url').value,
+    kontakDarurat: { nama: document.getElementById('prof-kd-nama').value, hp: document.getElementById('prof-kd-hp').value }
+  }).then(function(u) {
+    AppState.user = u;
+    showToast('Profil berhasil diperbarui!', 'success');
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+
+function saveSecurityPin() {
+  apiCall('updateSecurityPin', {
+    oldPin: document.getElementById('sec-old-pin').value,
+    newPin: document.getElementById('sec-new-pin').value
+  }).then(function() {
+    showToast('PIN Keamanan berhasil diubah!', 'success');
+  }).catch(function(e) { showToast(e.message, 'error'); });
+}
+</script>

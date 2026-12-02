@@ -12,12 +12,19 @@
 
 var PaxState = {
   step: 'IDLE', // IDLE | PICK_LOC | CHOOSE_SERVICE | ACTIVE_TRIP | RATE_TRIP
-  pickup: { label: 'Kota Maba (Lokasi GPS)', lat: 0.7069, lng: 128.2886 },
+  pickup: { label: 'Mendeteksi GPS Saat Ini...', lat: 0.7069, lng: 128.2886 },
+  gpsLocked: false,
+  gpsStatus: 'Mendeteksi GPS...',
   tujuan: null,
   stops: [],
-  selectingTarget: 'TUJUAN', // PICKUP | TUJUAN | STOP
+  selectingTarget: 'TUJUAN', // TUJUAN | STOP (Pickup dikunci GPS)
   jumlahDewasa: 1,
   estimate: null,
+  previewRoute: null,
+  pickupRoute: null,
+  routeSeq: 0,
+  pickupRouteSeq: 0,
+  lastFittedRouteKey: '',
   selectedServiceId: '',
   kodePromo: '',
   metodeBayar: 'TUNAI',
@@ -28,15 +35,20 @@ var PaxState = {
   searchTimer: null,
   searchSeq: 0,
   map: null,
-  markers: { pickup: null, tujuan: null, driver: null, nearby: [], routeLine: null, zones: [] }
+  markers: { pickup: null, tujuan: null, driver: null, nearby: [], pickupRouteLine: null, routeLine: null, zones: [] }
 };
 
 function initPassengerMode() {
   PaxState.step = 'IDLE';
   PaxState.activeDetail = null;
   PaxState.lastSeenStatus = '';
+  PaxState.gpsLocked = false;
+  PaxState.gpsStatus = 'Mendeteksi GPS...';
+  PaxState.previewRoute = null;
+  PaxState.pickupRoute = null;
+  PaxState.lastFittedRouteKey = '';
   renderPassengerShell();
-  detectPassengerGps();
+  detectPassengerGps(false);
   syncPassengerActiveOrder(true);
 
   AppState.pollTimer = setInterval(function() {
@@ -56,7 +68,7 @@ function renderPassengerShell() {
     '<button class="btn-icon" title="Menu" onclick="openPaxDrawer()">' + svgIcon('menu', 19) + '</button>' +
     '<div class="zone-chip" id="pax-zone-chip"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span>Halmahera Timur</span></div>' +
     '<div style="display:flex;gap:6px;">' +
-    '<button class="btn-icon" title="GPS Saya" onclick="detectPassengerGps()">' + svgIcon('gps', 18) + '</button>' +
+    '<button class="btn-icon" title="Kunci GPS Saya" onclick="detectPassengerGps(true)">' + svgIcon('gps', 18) + '</button>' +
     '<button class="btn-icon notif-badge-wrap" title="Notifikasi" onclick="openNotificationsSubpage()">' + svgIcon('bell', 18) + '</button>' +
     '</div></div>' +
     '<div id="pax-bottom-sheet" class="bottom-sheet"></div>' +
@@ -69,24 +81,53 @@ function renderPassengerShell() {
   renderPaxBottomSheet();
 }
 
+function isPassengerKotaMabaAllowed(label, lat, lng) {
+  if (/(buli|maba tengah|wasile|subaim|bicoli|maba selatan|maba utara|waijoi|cemara jaya)/i.test(String(label || ''))) {
+    return false;
+  }
+  if (lat && lng) {
+    var nLat = Number(lat);
+    var nLng = Number(lng);
+    if (nLat < 0.58 || nLat > 0.80 || nLng < 128.18 || nLng > 128.38) return false;
+  }
+  return true;
+}
+
+function getPassengerKotaMabaRadiusKm() {
+  var zones = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
+  for (var i = 0; i < zones.length; i++) {
+    if (zones[i].zonaId === 'ZON-001' || String(zones[i].namaZona || '').toLowerCase().indexOf('kota maba') >= 0) {
+      return Number(zones[i].radiusKm || 25);
+    }
+  }
+  return 25;
+}
+
+function drawPassengerZoneRing() {
+  var map = PaxState.map;
+  if (!map) return;
+  for (var i = 0; i < PaxState.markers.zones.length; i++) {
+    map.removeLayer(PaxState.markers.zones[i]);
+  }
+  PaxState.markers.zones = [];
+  var radKm = getPassengerKotaMabaRadiusKm();
+  var ring = L.circle([PaxState.pickup.lat, PaxState.pickup.lng], {
+    radius: radKm * 1000,
+    color: '#22C55E', weight: 1.5, dashArray: '6,6', fillColor: '#22C55E', fillOpacity: 0.02
+  }).addTo(map).bindTooltip('Area Kota Maba (' + radKm + ' km)');
+  PaxState.markers.zones.push(ring);
+}
+
 function initPassengerMap() {
   if (PaxState.map) { try { PaxState.map.remove(); } catch (e) {} }
   var map = L.map('pax-map', { zoomControl: false }).setView([PaxState.pickup.lat, PaxState.pickup.lng], 14);
   initSatelliteMapLayers(map, 'topright');
   PaxState.map = map;
+  PaxState.markers.zones = [];
 
-  // Gambar batas jangkauan zona aktif secara halus (tidak kotak menutupi citra satelit)
-  var zones = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
-  for (var i = 0; i < zones.length; i++) {
-    var z = zones[i];
-    if (z.aturanLuarWilayah === 'TOLAK') continue;
-    L.circle([z.pusatLat, z.pusatLng], {
-      radius: Number(z.radiusKm || 25) * 1000,
-      color: '#22C55E', weight: 1.5, dashArray: '6,6', fillColor: '#22C55E', fillOpacity: 0.02
-    }).addTo(map).bindTooltip(z.namaZona + ' (' + z.radiusKm + ' km)');
-  }
+  drawPassengerZoneRing();
 
-  // Klik peta untuk memindahkan pin saat memilih lokasi
+  // Klik peta langsung menentukan tujuan/singgah (titik jemput terkunci GPS)
   map.on('click', function(ev) {
     if (PaxState.step !== 'PICK_LOC') return;
     var lat = Math.round(ev.latlng.lat * 100000) / 100000;
@@ -98,24 +139,43 @@ function initPassengerMap() {
   refreshPassengerMapMarkers();
 }
 
-function detectPassengerGps() {
+function detectPassengerGps(manualTrigger) {
   if (!navigator.geolocation) {
+    PaxState.gpsLocked = false;
+    PaxState.gpsStatus = 'Browser tidak mendukung GPS';
+    if (manualTrigger) showToast('Perangkat/browser tidak mendukung GPS otomatis.', 'warn');
     refreshNearbyDriversOnMap();
     return;
   }
+  if (manualTrigger) showToast('Mengunci koordinat GPS Anda...', '');
   navigator.geolocation.getCurrentPosition(
     function(pos) {
-      PaxState.pickup.lat = pos.coords.latitude;
-      PaxState.pickup.lng = pos.coords.longitude;
-      PaxState.pickup.label = 'Lokasi GPS Saat Ini';
-      if (PaxState.map) PaxState.map.setView([PaxState.pickup.lat, PaxState.pickup.lng], 14);
+      var lat = Math.round(pos.coords.latitude * 100000) / 100000;
+      var lng = Math.round(pos.coords.longitude * 100000) / 100000;
+      PaxState.pickup.lat = lat;
+      PaxState.pickup.lng = lng;
+      PaxState.pickup.label = 'Lokasi GPS Terkunci (' + lat.toFixed(5) + ', ' + lng.toFixed(5) + ')';
+      PaxState.gpsLocked = true;
+      PaxState.gpsStatus = 'Terkunci GPS';
+      PaxState.coveredPlacesKey = '';
+      PaxState.previewRoute = null;
+      if (PaxState.map) {
+        PaxState.map.setView([lat, lng], 14);
+        drawPassengerZoneRing();
+      }
+      if (PaxState.step === 'PICK_LOC' || PaxState.step === 'IDLE') renderPaxBottomSheet();
       refreshPassengerMapMarkers();
       refreshNearbyDriversOnMap();
+      if (manualTrigger) showToast('Titik jemput dikunci di koordinat GPS Anda.', 'success');
     },
     function() {
+      PaxState.gpsLocked = false;
+      PaxState.gpsStatus = 'GPS belum terkunci';
+      if (manualTrigger) showToast('Aktifkan izin GPS perangkat agar titik jemput terkunci otomatis.', 'warn');
+      if (PaxState.step === 'PICK_LOC') renderPaxBottomSheet();
       refreshNearbyDriversOnMap();
     },
-    { enableHighAccuracy: true, timeout: 6000 }
+    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
   );
 }
 
@@ -140,9 +200,20 @@ function refreshNearbyDriversOnMap() {
     }
     var chip = document.getElementById('pax-zone-chip');
     if (chip && PaxState.step === 'IDLE') {
-      chip.innerHTML = '<img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span class="zone-dot"></span><span>' + list.length + ' Driver Aktif</span>';
+      chip.innerHTML = '<img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span class="zone-dot"></span><span>Kota Maba &bull; ' + list.length + ' Driver</span>';
     }
   }).catch(function() {});
+}
+
+function fitPassengerRouteBounds(map, routeKey) {
+  if (!map || !routeKey || PaxState.lastFittedRouteKey === routeKey) return;
+  var boundsPts = [];
+  if (PaxState.markers.routeLine) boundsPts = boundsPts.concat(PaxState.markers.routeLine.getLatLngs());
+  if (PaxState.markers.pickupRouteLine) boundsPts = boundsPts.concat(PaxState.markers.pickupRouteLine.getLatLngs());
+  if (boundsPts.length >= 2) {
+    PaxState.lastFittedRouteKey = routeKey;
+    try { map.fitBounds(L.latLngBounds(boundsPts), { padding: [55, 160] }); } catch (e) {}
+  }
 }
 
 function refreshPassengerMapMarkers() {
@@ -151,21 +222,16 @@ function refreshPassengerMapMarkers() {
   if (PaxState.markers.pickup) map.removeLayer(PaxState.markers.pickup);
   if (PaxState.markers.tujuan) map.removeLayer(PaxState.markers.tujuan);
   if (PaxState.markers.driver) map.removeLayer(PaxState.markers.driver);
-  if (PaxState.markers.routeLine) map.removeLayer(PaxState.markers.routeLine);
+  if (PaxState.markers.pickupRouteLine) { map.removeLayer(PaxState.markers.pickupRouteLine); PaxState.markers.pickupRouteLine = null; }
+  if (PaxState.markers.routeLine) { map.removeLayer(PaxState.markers.routeLine); PaxState.markers.routeLine = null; }
 
-  // Pickup marker (bisa digeser/drag saat PICK_LOC)
+  // Pickup marker terkunci pada koordinat GPS penumpang
   var pPin = L.divIcon({
     html: '<div style="background:#16A34A;color:#fff;width:26px;height:26px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;">J</div>',
     className: '', iconSize: [26, 26], iconAnchor: [13, 13]
   });
-  PaxState.markers.pickup = L.marker([PaxState.pickup.lat, PaxState.pickup.lng], { icon: pPin, draggable: PaxState.step === 'PICK_LOC' }).addTo(map);
-  PaxState.markers.pickup.on('dragend', function(ev) {
-    var ll = ev.target.getLatLng();
-    PaxState.pickup.lat = Math.round(ll.lat * 100000) / 100000;
-    PaxState.pickup.lng = Math.round(ll.lng * 100000) / 100000;
-    PaxState.pickup.label = 'Pin Jemput (' + PaxState.pickup.lat + ', ' + PaxState.pickup.lng + ')';
-    renderPaxBottomSheet();
-  });
+  PaxState.markers.pickup = L.marker([PaxState.pickup.lat, PaxState.pickup.lng], { icon: pPin, draggable: false })
+    .addTo(map).bindTooltip('Titik Jemput (Terkunci GPS)');
 
   if (PaxState.tujuan) {
     var dPin = L.divIcon({
@@ -178,15 +244,51 @@ function refreshPassengerMapMarkers() {
       PaxState.tujuan.lat = Math.round(ll.lat * 100000) / 100000;
       PaxState.tujuan.lng = Math.round(ll.lng * 100000) / 100000;
       PaxState.tujuan.label = 'Pin Tujuan (' + PaxState.tujuan.lat + ', ' + PaxState.tujuan.lng + ')';
+      PaxState.previewRoute = null;
+      PaxState.lastFittedRouteKey = '';
       renderPaxBottomSheet();
+      refreshPassengerMapMarkers();
     });
   }
 
-  if (PaxState.estimate && PaxState.estimate.geometryCoords) {
-    PaxState.markers.routeLine = L.polyline(PaxState.estimate.geometryCoords, { color: '#16A34A', weight: 4.5, opacity: 0.85 }).addTo(map);
-    try { map.fitBounds(PaxState.markers.routeLine.getBounds(), { padding: [50, 140] }); } catch (e) {}
+  // 1. Jalur Jalan Pengantaran (Jemput -> Tujuan) langsung tampil begitu tujuan ditentukan
+  var deliveryKey = '';
+  var deliveryCoords = null;
+  if (PaxState.step === 'CHOOSE_SERVICE' && PaxState.estimate && PaxState.estimate.geometryCoords) {
+    deliveryCoords = PaxState.estimate.geometryCoords;
+    deliveryKey = 'est:' + PaxState.pickup.lat.toFixed(4) + ',' + PaxState.pickup.lng.toFixed(4) + '->' + PaxState.tujuan.lat.toFixed(4) + ',' + PaxState.tujuan.lng.toFixed(4);
+  } else if (PaxState.tujuan && (PaxState.step === 'PICK_LOC' || PaxState.step === 'ACTIVE_TRIP')) {
+    var routePts = [{ lat: PaxState.pickup.lat, lng: PaxState.pickup.lng }];
+    if (PaxState.step === 'PICK_LOC') {
+      for (var s = 0; s < PaxState.stops.length; s++) routePts.push(PaxState.stops[s]);
+    }
+    routePts.push({ lat: PaxState.tujuan.lat, lng: PaxState.tujuan.lng });
+    deliveryKey = routePts.map(function(pt) { return Number(pt.lat).toFixed(4) + ',' + Number(pt.lng).toFixed(4); }).join('|');
+    if (PaxState.previewRoute && PaxState.previewRoute.key === deliveryKey && PaxState.previewRoute.coords.length >= 2) {
+      deliveryCoords = PaxState.previewRoute.coords;
+    } else {
+      var seq = ++PaxState.routeSeq;
+      fetchRoadRouteGeometry(routePts).then(function(res) {
+        if (seq !== PaxState.routeSeq || !PaxState.map || !PaxState.tujuan) return;
+        PaxState.previewRoute = { key: deliveryKey, coords: res.coords, distanceKm: res.distanceKm, durationMin: res.durationMin };
+        if (PaxState.markers.routeLine) PaxState.map.removeLayer(PaxState.markers.routeLine);
+        PaxState.markers.routeLine = L.polyline(res.coords, { color: '#16A34A', weight: 5, opacity: 0.9 }).addTo(PaxState.map).bindTooltip('Jalur Menuju Tujuan');
+        fitPassengerRouteBounds(PaxState.map, deliveryKey);
+        var infoEl = document.getElementById('pax-route-preview-bar');
+        if (infoEl && res.distanceKm > 0) {
+          infoEl.innerHTML = 'Rute Jalan: <strong>' + res.distanceKm + ' km</strong> &bull; ~' + res.durationMin + ' mnt';
+          infoEl.style.display = 'block';
+        }
+      });
+    }
   }
 
+  if (deliveryCoords && deliveryCoords.length >= 2) {
+    PaxState.markers.routeLine = L.polyline(deliveryCoords, { color: '#16A34A', weight: 5, opacity: 0.9 }).addTo(map).bindTooltip('Jalur Menuju Tujuan');
+    fitPassengerRouteBounds(map, deliveryKey);
+  }
+
+  // 2. Posisi Driver & Jalur Jalan Penjemputan (Driver -> Titik Jemput) saat ACTIVE_TRIP
   if (PaxState.activeDetail && PaxState.activeDetail.driver && PaxState.activeDetail.driver.lat) {
     var drv = PaxState.activeDetail.driver;
     var drvPin = L.divIcon({
@@ -194,6 +296,23 @@ function refreshPassengerMapMarkers() {
       className: '', iconSize: [34, 34], iconAnchor: [17, 17]
     });
     PaxState.markers.driver = L.marker([drv.lat, drv.lng], { icon: drvPin }).addTo(map).bindPopup(escHtml(drv.namaLengkap));
+
+    var ordStatus = (PaxState.activeDetail.order && PaxState.activeDetail.order.statusOrder) ? PaxState.activeDetail.order.statusOrder : '';
+    if (ordStatus !== 'BERLANGSUNG') {
+      var pickKey = Number(drv.lat).toFixed(4) + ',' + Number(drv.lng).toFixed(4) + '|' + Number(PaxState.pickup.lat).toFixed(4) + ',' + Number(PaxState.pickup.lng).toFixed(4);
+      if (PaxState.pickupRoute && PaxState.pickupRoute.key === pickKey && PaxState.pickupRoute.coords.length >= 2) {
+        PaxState.markers.pickupRouteLine = L.polyline(PaxState.pickupRoute.coords, { color: '#2563EB', weight: 4.5, dashArray: '8,6', opacity: 0.92 }).addTo(map).bindTooltip('Jalur Penjemputan Driver');
+      } else {
+        var pSeq = ++PaxState.pickupRouteSeq;
+        fetchRoadRouteGeometry([{ lat: drv.lat, lng: drv.lng }, { lat: PaxState.pickup.lat, lng: PaxState.pickup.lng }]).then(function(pRes) {
+          if (pSeq !== PaxState.pickupRouteSeq || !PaxState.map) return;
+          PaxState.pickupRoute = { key: pickKey, coords: pRes.coords };
+          if (PaxState.markers.pickupRouteLine) PaxState.map.removeLayer(PaxState.markers.pickupRouteLine);
+          PaxState.markers.pickupRouteLine = L.polyline(pRes.coords, { color: '#2563EB', weight: 4.5, dashArray: '8,6', opacity: 0.92 }).addTo(PaxState.map).bindTooltip('Jalur Penjemputan Driver');
+          fitPassengerRouteBounds(PaxState.map, 'active:' + pickKey + ':' + deliveryKey);
+        });
+      }
+    }
   }
 }
 
@@ -256,24 +375,29 @@ function renderPaxBottomSheet() {
     ) : '';
 
     var quickChips = '';
-    if (u.alamatRumah && u.alamatRumah.label) {
+    if (u.alamatRumah && u.alamatRumah.label && isPassengerKotaMabaAllowed(u.alamatRumah.label, u.alamatRumah.lat, u.alamatRumah.lng)) {
       quickChips += '<button class="quick-loc-chip" onclick="quickSelectDest(\'RUMAH\')">Rumah</button>';
     }
-    if (u.alamatKantor && u.alamatKantor.label) {
+    if (u.alamatKantor && u.alamatKantor.label && isPassengerKotaMabaAllowed(u.alamatKantor.label, u.alamatKantor.lat, u.alamatKantor.lng)) {
       quickChips += '<button class="quick-loc-chip" onclick="quickSelectDest(\'KANTOR\')">Kantor</button>';
     }
     var favs = u.lokasiFavorit || [];
-    for (var f = 0; f < Math.min(favs.length, 4); f++) {
-      quickChips += '<button class="quick-loc-chip" onclick="quickSelectFav(' + f + ')">' + escHtml(favs[f].label) + '</button>';
+    for (var f = 0; f < favs.length; f++) {
+      if (isPassengerKotaMabaAllowed(favs[f].label, favs[f].lat, favs[f].lng)) {
+        quickChips += '<button class="quick-loc-chip" onclick="quickSelectFav(' + f + ')">' + escHtml(favs[f].label) + '</button>';
+      }
     }
 
     sheet.innerHTML =
       '<div class="sheet-handle"></div>' +
       bannerHtml +
-      '<div style="font-size:12px;color:var(--slate-500);margin-bottom:4px;">Halo, <strong>' + escHtml(u.namaLengkap) + '</strong></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--slate-500);margin-bottom:4px;">' +
+      '<span>Halo, <strong>' + escHtml(u.namaLengkap) + '</strong></span>' +
+      (PaxState.gpsLocked ? '<span class="badge badge-green">GPS Terkunci</span>' : '<button type="button" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:11px;" onclick="detectPassengerGps(true)">Kunci GPS</button>') +
+      '</div>' +
       '<div class="search-trigger-box" onclick="openPickLocationStep()">' +
       '<span style="color:var(--green-600);">' + svgIcon('pin', 20) + '</span>' +
-      '<span style="font-weight:700;color:var(--slate-700);">Mau pergi ke mana hari ini?</span>' +
+      '<span style="font-weight:700;color:var(--slate-700);">Mau pergi ke mana di Kota Maba?</span>' +
       '</div>' +
       '<div class="quick-loc-row">' + quickChips +
       '<button class="quick-loc-chip" style="background:var(--slate-100);color:var(--slate-700);border-color:var(--slate-200);" onclick="openPaxSavedLocations()">+ Atur Alamat</button>' +
@@ -284,26 +408,33 @@ function renderPaxBottomSheet() {
       stopsHtml += '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;background:var(--slate-50);padding:7px 10px;border-radius:10px;">' +
         '<span class="badge badge-amber">Singgah ' + (s + 1) + '</span>' +
         '<span style="flex:1;font-size:12px;">' + escHtml(PaxState.stops[s].label) + '</span>' +
-        '<button class="btn btn-sm btn-secondary" onclick="PaxState.stops.splice(' + s + ',1);renderPaxBottomSheet();">x</button></div>';
+        '<button class="btn btn-sm btn-secondary" onclick="PaxState.stops.splice(' + s + ',1);PaxState.previewRoute=null;PaxState.lastFittedRouteKey=\'\';renderPaxBottomSheet();refreshPassengerMapMarkers();">x</button></div>';
     }
+
+    var previewInfoText = (PaxState.tujuan && PaxState.previewRoute && PaxState.previewRoute.distanceKm > 0)
+      ? ('Rute Jalan: <strong>' + PaxState.previewRoute.distanceKm + ' km</strong> &bull; ~' + PaxState.previewRoute.durationMin + ' mnt')
+      : '';
 
     sheet.innerHTML =
       '<div class="sheet-handle"></div>' +
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">' +
       '<button class="btn btn-sm btn-secondary" onclick="goToPaxDashboard()">' + svgIcon('back', 14) + ' Dashboard</button>' +
-      '<strong style="font-size:14.5px;flex:1;text-align:right;">Tentukan Lokasi</strong></div>' +
-      '<div style="font-size:11.5px;color:var(--green-700);margin-bottom:8px;">Tip: Klik di peta atau geser pin (J / T). Daftar hanya menampilkan area aktif ter-cover.</div>' +
+      '<strong style="font-size:14.5px;flex:1;text-align:right;">Tentukan Lokasi Tujuan</strong></div>' +
+      '<div style="font-size:11.5px;color:var(--green-700);margin-bottom:8px;">Titik jemput dikunci GPS saat masuk. Pilih tujuan area Kota Maba (&le; 25 km jalan).</div>' +
       '<div class="form-group" style="margin-bottom:8px;">' +
-      '<label class="form-label">Lokasi Penjemputan <span style="color:var(--green-600);cursor:pointer;" onclick="PaxState.selectingTarget=\'PICKUP\';renderPaxBottomSheet();">' + (PaxState.selectingTarget === 'PICKUP' ? '(Aktif di Peta)' : '(Klik untuk pilih)') + '</span></label>' +
-      '<input id="pax-search-pickup" class="form-input" value="' + escHtml(PaxState.pickup.label) + '" oninput="runPlaceSearch(this.value,\'PICKUP\')" onfocus="PaxState.selectingTarget=\'PICKUP\'"></div>' +
+      '<label class="form-label" style="display:flex;justify-content:space-between;align-items:center;"><span>Lokasi Penjemputan Driver</span>' +
+      (PaxState.gpsLocked ? '<span class="badge badge-green">Terkunci GPS</span>' : '<button type="button" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:11px;" onclick="detectPassengerGps(true)">Kunci GPS Saya</button>') +
+      '</label>' +
+      '<input id="pax-search-pickup" class="form-input" readonly style="background:var(--slate-100);color:var(--slate-700);font-weight:600;cursor:default;" value="' + escHtml(PaxState.pickup.label) + '"></div>' +
       stopsHtml +
       '<div class="form-group" style="margin-bottom:8px;">' +
-      '<label class="form-label">Lokasi Tujuan <span style="color:var(--green-600);cursor:pointer;" onclick="PaxState.selectingTarget=\'TUJUAN\';renderPaxBottomSheet();">' + (PaxState.selectingTarget === 'TUJUAN' ? '(Aktif di Peta)' : '(Klik untuk pilih)') + '</span></label>' +
-      '<input id="pax-search-tujuan" class="form-input" placeholder="Cari tujuan di area aktif..." value="' + escHtml(PaxState.tujuan ? PaxState.tujuan.label : '') + '" oninput="runPlaceSearch(this.value,\'TUJUAN\')" onfocus="PaxState.selectingTarget=\'TUJUAN\'"></div>' +
+      '<label class="form-label">Lokasi Tujuan <span style="color:var(--green-600);cursor:pointer;" onclick="PaxState.selectingTarget=\'TUJUAN\';renderPaxBottomSheet();">' + (PaxState.selectingTarget === 'TUJUAN' ? '(Aktif di Peta)' : '(Klik untuk pilih tujuan)') + '</span></label>' +
+      '<input id="pax-search-tujuan" class="form-input" placeholder="Cari tujuan khusus Kota Maba..." value="' + escHtml(PaxState.tujuan ? PaxState.tujuan.label : '') + '" oninput="runPlaceSearch(this.value,\'TUJUAN\')" onfocus="PaxState.selectingTarget=\'TUJUAN\'"></div>' +
       '<div style="display:flex;gap:8px;margin-bottom:8px;">' +
-      '<button class="btn btn-sm btn-outline" onclick="PaxState.selectingTarget=\'STOP\';runPlaceSearch(\'\',\'STOP\');showToast(\'Pilih titik pemberhentian dalam area aktif\',\'warn\');">+ Titik Pemberhentian</button>' +
-      '<button class="btn btn-sm btn-secondary" onclick="runPlaceSearch(\'\', PaxState.selectingTarget)">Area Ter-cover</button></div>' +
-      '<div id="pax-place-results" style="max-height:160px;overflow-y:auto;margin-bottom:10px;"></div>' +
+      '<button class="btn btn-sm btn-outline" onclick="PaxState.selectingTarget=\'STOP\';runPlaceSearch(\'\',\'STOP\');showToast(\'Pilih titik pemberhentian di area Kota Maba\',\'warn\');">+ Titik Pemberhentian</button>' +
+      '<button class="btn btn-sm btn-secondary" onclick="runPlaceSearch(\'\', PaxState.selectingTarget)">Area Kota Maba</button></div>' +
+      '<div id="pax-place-results" style="max-height:150px;overflow-y:auto;margin-bottom:8px;"></div>' +
+      '<div id="pax-route-preview-bar" style="' + (previewInfoText ? 'display:block;' : 'display:none;') + 'background:var(--green-50);border:1px solid #BBF7D0;color:var(--green-700);border-radius:10px;padding:6px 10px;font-size:12px;margin-bottom:8px;text-align:center;">' + previewInfoText + '</div>' +
       '<button class="btn btn-primary btn-block" onclick="proceedToServiceChoice()">Lanjut Pilih Kendaraan & Tarif</button>';
     runPlaceSearch('', PaxState.selectingTarget);
   } else if (PaxState.step === 'CHOOSE_SERVICE') {
@@ -467,6 +598,8 @@ function quickSelectFav(idx) {
 function goToPaxDashboard() {
   PaxState.step = 'IDLE';
   PaxState.estimate = null;
+  PaxState.previewRoute = null;
+  PaxState.lastFittedRouteKey = '';
   renderPaxBottomSheet();
   refreshPassengerMapMarkers();
 }
@@ -475,7 +608,7 @@ function renderPlaceResultsList(list) {
   var box = document.getElementById('pax-place-results');
   if (!box) return;
   if (!list || list.length === 0) {
-    box.innerHTML = '<div style="font-size:12px;color:var(--slate-500);padding:6px;">Tidak ada titik di dalam area ter-cover. Klik peta langsung untuk menandai lokasi.</div>';
+    box.innerHTML = '<div style="font-size:12px;color:var(--slate-500);padding:6px;">Tidak ada titik di dalam area Kota Maba (&le; 25 km jalan). Klik peta langsung untuk menandai lokasi.</div>';
     return;
   }
   var html = '';
@@ -491,11 +624,11 @@ function renderPlaceResultsList(list) {
 }
 
 function runPlaceSearch(q, target) {
-  PaxState.selectingTarget = target;
+  PaxState.selectingTarget = (target === 'STOP') ? 'STOP' : 'TUJUAN';
   var cleanQ = String(q || '').trim().toLowerCase();
   var key = PaxState.pickup.lat.toFixed(3) + ',' + PaxState.pickup.lng.toFixed(3);
 
-  // 1. Saring instan (0 ms) di browser dari daftar lokasi yang ter-cover area aktif
+  // 1. Saring instan (0 ms) di browser dari daftar lokasi Kota Maba yang ter-cover
   if (PaxState.coveredPlacesKey === key && PaxState.coveredPlaces.length > 0) {
     var instant = !cleanQ ? PaxState.coveredPlaces : PaxState.coveredPlaces.filter(function(it) {
       return String(it.label).toLowerCase().indexOf(cleanQ) >= 0 || String(it.tag || '').toLowerCase().indexOf(cleanQ) >= 0;
@@ -526,15 +659,14 @@ function pickPlaceFromList(lat, lng, label) {
 }
 
 function applyPickedCoordinate(lat, lng, label) {
-  if (PaxState.selectingTarget === 'PICKUP') {
-    PaxState.pickup = { label: label, lat: lat, lng: lng };
-  } else if (PaxState.selectingTarget === 'STOP') {
+  if (PaxState.selectingTarget === 'STOP') {
     PaxState.stops.push({ label: label, lat: lat, lng: lng });
     PaxState.selectingTarget = 'TUJUAN';
   } else {
     PaxState.tujuan = { label: label, lat: lat, lng: lng };
   }
-  if (PaxState.map) PaxState.map.setView([lat, lng], 14);
+  PaxState.previewRoute = null;
+  PaxState.lastFittedRouteKey = '';
   renderPaxBottomSheet();
   refreshPassengerMapMarkers();
 }

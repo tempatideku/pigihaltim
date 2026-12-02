@@ -295,6 +295,55 @@ function initSatelliteMapLayers(map, switcherPos) {
   }).addTo(map);
 }
 
+function fetchRoadRouteGeometry(points) {
+  var validPts = [];
+  for (var i = 0; i < (points || []).length; i++) {
+    var pt = points[i];
+    if (pt && Number(pt.lat) && Number(pt.lng)) {
+      validPts.push({ lat: Number(pt.lat), lng: Number(pt.lng) });
+    }
+  }
+  if (validPts.length < 2) {
+    return Promise.resolve({ coords: [], distanceKm: 0, durationMin: 0, isRoad: false });
+  }
+
+  if (!AppState._routeCache) AppState._routeCache = {};
+  var cacheKey = validPts.map(function(p) {
+    return p.lat.toFixed(4) + ',' + p.lng.toFixed(4);
+  }).join('|');
+  if (AppState._routeCache[cacheKey]) {
+    return Promise.resolve(AppState._routeCache[cacheKey]);
+  }
+
+  var coordsStr = validPts.map(function(p) { return p.lng + ',' + p.lat; }).join(';');
+  var osrmUrl = 'https://router.project-osrm.org/route/v1/driving/' + coordsStr + '?overview=full&geometries=geojson';
+  return fetch(osrmUrl).then(function(r) {
+    if (!r.ok) throw new Error('OSRM HTTP ' + r.status);
+    return r.json();
+  }).then(function(json) {
+    if (!json || !json.routes || json.routes.length === 0) throw new Error('No OSRM route');
+    var route = json.routes[0];
+    var coords = (route.geometry && route.geometry.coordinates)
+      ? route.geometry.coordinates.map(function(c) { return [c[1], c[0]]; })
+      : validPts.map(function(p) { return [p.lat, p.lng]; });
+    var out = {
+      coords: coords,
+      distanceKm: Math.max(0.1, Math.round((Number(route.distance || 0) / 1000) * 10) / 10),
+      durationMin: Math.max(1, Math.round(Number(route.duration || 0) / 60)),
+      isRoad: true
+    };
+    AppState._routeCache[cacheKey] = out;
+    return out;
+  }).catch(function() {
+    return {
+      coords: validPts.map(function(p) { return [p.lat, p.lng]; }),
+      distanceKm: 0,
+      durationMin: 0,
+      isRoad: false
+    };
+  });
+}
+
 // --- VIEW PELACAKAN SHARED TRIP ---
 function renderSharedTripView(trip) {
   var mv = document.getElementById('main-viewport');

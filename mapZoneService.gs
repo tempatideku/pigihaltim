@@ -183,16 +183,102 @@ function validateLocationAgainstZones_(lat, lng) {
   };
 }
 
+var KOTA_MABA_EXCLUDE_REGEX = /\b(buli|maba tengah|wasile|subaim|bicoli|maba selatan|maba utara|waijoi|cemara jaya|bandar udara buli|bandara buli)\b/i;
+
+function getKotaMabaZone_(zones) {
+  var list = zones || getActiveZones_();
+  for (var i = 0; i < list.length; i++) {
+    var z = list[i];
+    if (z.zonaId === 'ZON-001') return z;
+    var nm = String(z.namaZona || '').toLowerCase();
+    if (nm.indexOf('kota maba') >= 0 || (nm.indexOf('maba') >= 0 && nm.indexOf('selatan') < 0 && nm.indexOf('tengah') < 0 && nm.indexOf('utara') < 0 && nm.indexOf('buli') < 0)) {
+      return z;
+    }
+  }
+  return {
+    zonaId: 'ZON-001',
+    namaZona: 'Maba & Kota Maba',
+    pusatLat: 0.7069,
+    pusatLng: 128.2886,
+    radiusKm: 25,
+    aturanLuarWilayah: 'IZINKAN_SURCHARGE'
+  };
+}
+
+function isKotaMabaCandidate_(label, tag, nLat, nLng, rLat, rLng, mabaZone, maxRadiusKm) {
+  if (KOTA_MABA_EXCLUDE_REGEX.test(String(label || '')) || KOTA_MABA_EXCLUDE_REGEX.test(String(tag || ''))) {
+    return false;
+  }
+  // Batas geografis wilayah Kota Maba (di selatan garis Buli 0.80 & barat Maba Selatan)
+  if (nLat < 0.58 || nLat > 0.80 || nLng < 128.18 || nLng > 128.38) {
+    return false;
+  }
+  var distFromRef = haversineKm_(rLat, rLng, nLat, nLng);
+  var distFromCenter = haversineKm_(Number(mabaZone.pusatLat || 0.7069), Number(mabaZone.pusatLng || 128.2886), nLat, nLng);
+  if (distFromRef > maxRadiusKm && distFromCenter > maxRadiusKm) {
+    return false;
+  }
+  var destEval = validateLocationAgainstZones_(nLat, nLng);
+  if (destEval && destEval.zone && destEval.zone.zonaId && mabaZone.zonaId && destEval.zone.zonaId !== mabaZone.zonaId) {
+    return false;
+  }
+  return true;
+}
+
+function applyRoadDistancesFromOrigin_(rLat, rLng, candidates, maxRadiusKm) {
+  if (!candidates || candidates.length === 0) return [];
+  var sliced = candidates.slice(0, 15);
+  try {
+    var coords = [rLng + ',' + rLat];
+    for (var i = 0; i < sliced.length; i++) {
+      coords.push(sliced[i].lng + ',' + sliced[i].lat);
+    }
+    var url = 'https://router.project-osrm.org/table/v1/driving/' + coords.join(';') + '?sources=0&annotations=distance,duration';
+    var resp = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (resp.getResponseCode() === 200) {
+      var json = JSON.parse(resp.getContentText());
+      if (json.code === 'Ok' && json.distances && json.distances[0]) {
+        var dists = json.distances[0];
+        var durs = (json.durations && json.durations[0]) ? json.durations[0] : [];
+        var filtered = [];
+        for (var j = 0; j < sliced.length; j++) {
+          var rawDist = dists[j + 1];
+          if (rawDist === null || rawDist === undefined) continue;
+          var roadKm = Math.round((Number(rawDist) / 1000) * 10) / 10;
+          if (roadKm > maxRadiusKm) continue;
+          sliced[j].jarakKm = roadKm;
+          if (durs[j + 1] !== null && durs[j + 1] !== undefined) {
+            sliced[j].estimasiMenit = Math.max(1, Math.round(Number(durs[j + 1]) / 60));
+          }
+          filtered.push(sliced[j]);
+        }
+        return filtered;
+      }
+    }
+  } catch (e) {
+    // Fallback konservatif estimasi jarak jalan (1.35x Haversine)
+  }
+
+  var fallback = [];
+  for (var k = 0; k < sliced.length; k++) {
+    var estRoad = Math.round((sliced[k]._straightKm * 1.35) * 10) / 10;
+    if (estRoad <= maxRadiusKm) {
+      sliced[k].jarakKm = estRoad;
+      fallback.push(sliced[k]);
+    }
+  }
+  return fallback;
+}
+
 function mapSearchPlaces_(query, sessionUser, refLat, refLng) {
   var q = String(query || '').trim().toLowerCase();
   var rLat = Number(refLat || 0.7069);
   var rLng = Number(refLng || 128.2886);
-  var refEval = validateLocationAgainstZones_(rLat, rLng);
-  var activeZone = refEval.zone || {};
-  var maxRadiusKm = Number(activeZone.radiusKm || 25);
-  var zLat = Number(activeZone.pusatLat || rLat);
-  var zLng = Number(activeZone.pusatLng || rLng);
-  var results = [];
+  var mabaZone = getKotaMabaZone_();
+  var maxRadiusKm = Number(mabaZone.radiusKm || 25);
+  var zLat = Number(mabaZone.pusatLat || rLat);
+  var zLng = Number(mabaZone.pusatLng || rLng);
+  var candidates = [];
   var seenLabels = {};
 
   function pushIfCovered(label, lat, lng, tag) {
@@ -200,27 +286,21 @@ function mapSearchPlaces_(query, sessionUser, refLat, refLng) {
     var nLng = Number(lng);
     if (!nLat || !nLng) return;
     if (seenLabels[label]) return;
+    if (!isKotaMabaCandidate_(label, tag, nLat, nLng, rLat, rLng, mabaZone, maxRadiusKm)) return;
 
     var distFromRef = haversineKm_(rLat, rLng, nLat, nLng);
-    var distFromZone = haversineKm_(zLat, zLng, nLat, nLng);
-    var destEval = validateLocationAgainstZones_(nLat, nLng);
-
-    // Hanya tampilkan lokasi yang masih dalam jangkauan radius aktif (misal 25 km) & tidak ditolak zona
-    if (distFromZone > maxRadiusKm && distFromRef > maxRadiusKm) return;
-    if (!destEval.insideAny && destEval.zone && destEval.zone.aturanLuarWilayah === 'TOLAK') return;
-    if (destEval.insideAny && destEval.zone && destEval.zone.aturanLuarWilayah === 'TOLAK' && activeZone.zonaId && destEval.zone.zonaId !== activeZone.zonaId) return;
-
     seenLabels[label] = true;
-    results.push({
+    candidates.push({
       label: label,
       lat: nLat,
       lng: nLng,
       tag: tag,
+      _straightKm: distFromRef,
       jarakKm: Math.round(distFromRef * 10) / 10
     });
   }
 
-  // 1. Lokasi Tersimpan milik user (Rumah, Kantor, Favorit) dalam cakupan radius aktif
+  // 1. Lokasi Tersimpan milik user (khusus yang berada di area Kota Maba)
   if (sessionUser) {
     if (sessionUser.alamatRumah && sessionUser.alamatRumah.label) {
       var lblHome = 'Rumah: ' + sessionUser.alamatRumah.label;
@@ -242,7 +322,7 @@ function mapSearchPlaces_(query, sessionUser, refLat, refLng) {
     }
   }
 
-  // 2. Landmark Halmahera Timur yang ter-cover area aktif
+  // 2. Landmark khusus Kota Maba yang ter-cover area aktif
   for (var i = 0; i < HALTIM_LANDMARKS.length; i++) {
     var lm = HALTIM_LANDMARKS[i];
     if (!q || lm.label.toLowerCase().indexOf(q) >= 0 || lm.area.toLowerCase().indexOf(q) >= 0) {
@@ -250,11 +330,10 @@ function mapSearchPlaces_(query, sessionUser, refLat, refLng) {
     }
   }
 
-  // 3. Pencarian dinamis Nominatim OpenStreetMap berbatas area aktif jika query >= 3 karakter
+  // 3. Pencarian dinamis Nominatim OSM khusus seputaran Kota Maba jika query >= 3 karakter
   if (q.length >= 3) {
     try {
-      var dDeg = Math.max(0.2, maxRadiusKm / 111);
-      var viewbox = (zLng - dDeg) + ',' + (zLat + dDeg) + ',' + (zLng + dDeg) + ',' + (zLat - dDeg);
+      var viewbox = '128.18,0.80,128.38,0.58';
       var nomUrl = 'https://nominatim.openstreetmap.org/search?format=json&limit=8&countrycodes=id&viewbox=' +
         encodeURIComponent(viewbox) + '&bounded=1&q=' + encodeURIComponent(query);
       var resp = UrlFetchApp.fetch(nomUrl, {
@@ -272,6 +351,11 @@ function mapSearchPlaces_(query, sessionUser, refLat, refLng) {
     }
   }
 
+  // 4. Hitung jarak tempuh jalan raya sebenarnya (OSRM) dari titik penumpang & saring <= 25 km
+  var results = applyRoadDistancesFromOrigin_(rLat, rLng, candidates, maxRadiusKm);
+  for (var r = 0; r < results.length; r++) {
+    delete results[r]._straightKm;
+  }
   results.sort(function(a, b) { return a.jarakKm - b.jarakKm; });
   return results.slice(0, 15);
 }
@@ -334,7 +418,7 @@ function calculateRouteMetrics_(points) {
 
   try {
     var coordsStr = points.map(function(p) { return p.lng + ',' + p.lat; }).join(';');
-    var osrmUrl = 'https://router.project-osrm.org/route/v1/driving/' + coordsStr + '?overview=simplified&geometries=geojson';
+    var osrmUrl = 'https://router.project-osrm.org/route/v1/driving/' + coordsStr + '?overview=full&geometries=geojson';
     var resp = UrlFetchApp.fetch(osrmUrl, { muteHttpExceptions: true });
     if (resp.getResponseCode() === 200) {
       var json = JSON.parse(resp.getContentText());

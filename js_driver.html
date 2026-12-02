@@ -13,8 +13,13 @@ var DrvState = {
   dashboard: null,
   offers: [],
   offerCountdownTimer: null,
+  pickupRoute: null,
+  deliveryRoute: null,
+  pickupRouteSeq: 0,
+  deliveryRouteSeq: 0,
+  lastFittedKey: '',
   map: null,
-  markers: { driver: null, pickup: null, tujuan: null, routeLine: null }
+  markers: { driver: null, pickup: null, tujuan: null, pickupRouteLine: null, routeLine: null }
 };
 
 function initDriverMode() {
@@ -96,6 +101,17 @@ function detectDriverGps(toastFeedback) {
   }, { enableHighAccuracy: true, timeout: 6000 });
 }
 
+function fitDriverRouteBounds(map, routeKey) {
+  if (!map || !routeKey || DrvState.lastFittedKey === routeKey) return;
+  var boundsPts = [];
+  if (DrvState.markers.routeLine) boundsPts = boundsPts.concat(DrvState.markers.routeLine.getLatLngs());
+  if (DrvState.markers.pickupRouteLine) boundsPts = boundsPts.concat(DrvState.markers.pickupRouteLine.getLatLngs());
+  if (boundsPts.length >= 2) {
+    DrvState.lastFittedKey = routeKey;
+    try { map.fitBounds(L.latLngBounds(boundsPts), { padding: [55, 160] }); } catch (e) {}
+  }
+}
+
 function refreshDriverMapLayers() {
   var map = DrvState.map;
   var p = AppState.driverProfile;
@@ -104,20 +120,66 @@ function refreshDriverMapLayers() {
   if (DrvState.markers.driver) map.removeLayer(DrvState.markers.driver);
   if (DrvState.markers.pickup) map.removeLayer(DrvState.markers.pickup);
   if (DrvState.markers.tujuan) map.removeLayer(DrvState.markers.tujuan);
-  if (DrvState.markers.routeLine) map.removeLayer(DrvState.markers.routeLine);
+  if (DrvState.markers.pickupRouteLine) { map.removeLayer(DrvState.markers.pickupRouteLine); DrvState.markers.pickupRouteLine = null; }
+  if (DrvState.markers.routeLine) { map.removeLayer(DrvState.markers.routeLine); DrvState.markers.routeLine = null; }
 
+  var drvLat = Number(p.latTerakhir || 0.7069);
+  var drvLng = Number(p.lngTerakhir || 128.2886);
   var drvIcon = L.divIcon({
     html: '<div style="background:#16A34A;color:#fff;width:32px;height:32px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">' + svgIcon('car', 16) + '</div>',
     className: '', iconSize: [32, 32], iconAnchor: [16, 16]
   });
-  DrvState.markers.driver = L.marker([p.latTerakhir || 0.7069, p.lngTerakhir || 128.2886], { icon: drvIcon }).addTo(map);
+  DrvState.markers.driver = L.marker([drvLat, drvLng], { icon: drvIcon }).addTo(map);
 
   var active = DrvState.dashboard && DrvState.dashboard.activeOrder;
-  if (active && active.order) {
-    var o = active.order;
-    DrvState.markers.pickup = L.marker([o.pickupLat, o.pickupLng]).addTo(map).bindPopup('Jemput: ' + escHtml(o.pickupAlamat));
-    DrvState.markers.tujuan = L.marker([o.tujuanLat, o.tujuanLng]).addTo(map).bindPopup('Tujuan: ' + escHtml(o.tujuanAlamat));
-    DrvState.markers.routeLine = L.polyline([[o.pickupLat, o.pickupLng], [o.tujuanLat, o.tujuanLng]], { color: '#16A34A', weight: 4 }).addTo(map);
+  var targetOrder = (active && active.order) ? active.order : (DrvState.offers && DrvState.offers.length > 0 ? DrvState.offers[0] : null);
+  if (targetOrder) {
+    var o = targetOrder;
+    var jPin = L.divIcon({
+      html: '<div style="background:#2563EB;color:#fff;width:26px;height:26px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;">J</div>',
+      className: '', iconSize: [26, 26], iconAnchor: [13, 13]
+    });
+    var tPin = L.divIcon({
+      html: '<div style="background:#0F172A;color:#fff;width:26px;height:26px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;">T</div>',
+      className: '', iconSize: [26, 26], iconAnchor: [13, 13]
+    });
+    DrvState.markers.pickup = L.marker([o.pickupLat, o.pickupLng], { icon: jPin }).addTo(map).bindPopup('Jemput: ' + escHtml(o.pickupAlamat));
+    DrvState.markers.tujuan = L.marker([o.tujuanLat, o.tujuanLng], { icon: tPin }).addTo(map).bindPopup('Tujuan: ' + escHtml(o.tujuanAlamat));
+
+    // 1. Jalur Jalan Pengantaran (Jemput -> Tujuan)
+    var delPts = [{ lat: o.pickupLat, lng: o.pickupLng }, { lat: o.tujuanLat, lng: o.tujuanLng }];
+    var delKey = Number(o.pickupLat).toFixed(4) + ',' + Number(o.pickupLng).toFixed(4) + '|' + Number(o.tujuanLat).toFixed(4) + ',' + Number(o.tujuanLng).toFixed(4);
+    if (DrvState.deliveryRoute && DrvState.deliveryRoute.key === delKey) {
+      DrvState.markers.routeLine = L.polyline(DrvState.deliveryRoute.coords, { color: '#16A34A', weight: 5, opacity: 0.9 }).addTo(map).bindTooltip('Jalur Pengantaran ke Tujuan');
+      fitDriverRouteBounds(map, delKey);
+    } else {
+      var dSeq = ++DrvState.deliveryRouteSeq;
+      fetchRoadRouteGeometry(delPts).then(function(res) {
+        if (dSeq !== DrvState.deliveryRouteSeq || !DrvState.map) return;
+        DrvState.deliveryRoute = { key: delKey, coords: res.coords };
+        if (DrvState.markers.routeLine) DrvState.map.removeLayer(DrvState.markers.routeLine);
+        DrvState.markers.routeLine = L.polyline(res.coords, { color: '#16A34A', weight: 5, opacity: 0.9 }).addTo(DrvState.map).bindTooltip('Jalur Pengantaran ke Tujuan');
+        fitDriverRouteBounds(DrvState.map, delKey);
+      });
+    }
+
+    // 2. Jalur Jalan Penjemputan (Driver -> Titik Jemput Penumpang)
+    if (o.statusOrder !== 'BERLANGSUNG') {
+      var pickPts = [{ lat: drvLat, lng: drvLng }, { lat: o.pickupLat, lng: o.pickupLng }];
+      var pickKey = drvLat.toFixed(4) + ',' + drvLng.toFixed(4) + '|' + Number(o.pickupLat).toFixed(4) + ',' + Number(o.pickupLng).toFixed(4);
+      if (DrvState.pickupRoute && DrvState.pickupRoute.key === pickKey) {
+        DrvState.markers.pickupRouteLine = L.polyline(DrvState.pickupRoute.coords, { color: '#2563EB', weight: 4.5, dashArray: '8,6', opacity: 0.92 }).addTo(map).bindTooltip('Jalur Penjemputan Penumpang');
+      } else {
+        var pSeq = ++DrvState.pickupRouteSeq;
+        fetchRoadRouteGeometry(pickPts).then(function(pRes) {
+          if (pSeq !== DrvState.pickupRouteSeq || !DrvState.map) return;
+          DrvState.pickupRoute = { key: pickKey, coords: pRes.coords };
+          if (DrvState.markers.pickupRouteLine) DrvState.map.removeLayer(DrvState.markers.pickupRouteLine);
+          DrvState.markers.pickupRouteLine = L.polyline(pRes.coords, { color: '#2563EB', weight: 4.5, dashArray: '8,6', opacity: 0.92 }).addTo(DrvState.map).bindTooltip('Jalur Penjemputan Penumpang');
+          fitDriverRouteBounds(DrvState.map, 'drv:' + pickKey + ':' + delKey);
+        });
+      }
+    }
   }
 
   var chip = document.getElementById('drv-zone-chip');
@@ -147,10 +209,12 @@ function pollDriverUpdates() {
         }
         DrvState.offers = offers || [];
         renderDriverBottomSheet();
+        refreshDriverMapLayers();
       }).catch(function() {});
     } else {
       DrvState.offers = [];
       renderDriverBottomSheet();
+      refreshDriverMapLayers();
     }
   }).catch(function() {});
 }

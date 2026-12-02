@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbxfyan4tkG68hxdc-wUOqcrcwglxGYhVrGa5HJMa8P_6L8dHsSLHMQhFmhpxMSAIZ_hcQ/exec';
+const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbzAMFCvmO4hRrlTbjyKDMkx3jpIv-DH0HGTBVukYzjSiva6KJOWoieIqxGe8JYXHqgjQA/exec';
 const gasUrl = process.env.GAS_API_URL || DEFAULT_GAS_URL;
 
 const read = (file) => fs.readFileSync(path.join(__dirname, file), 'utf8');

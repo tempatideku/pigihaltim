@@ -23,6 +23,10 @@ var PaxState = {
   metodeBayar: 'TUNAI',
   activeDetail: null,
   lastSeenStatus: '',
+  coveredPlaces: [],
+  coveredPlacesKey: '',
+  searchTimer: null,
+  searchSeq: 0,
   map: null,
   markers: { pickup: null, tujuan: null, driver: null, nearby: [], routeLine: null, zones: [] }
 };
@@ -67,17 +71,19 @@ function renderPassengerShell() {
 
 function initPassengerMap() {
   if (PaxState.map) { try { PaxState.map.remove(); } catch (e) {} }
-  var map = L.map('pax-map', { zoomControl: false }).setView([PaxState.pickup.lat, PaxState.pickup.lng], 13);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: 'OSM' }).addTo(map);
+  var map = L.map('pax-map', { zoomControl: false }).setView([PaxState.pickup.lat, PaxState.pickup.lng], 14);
+  initSatelliteMapLayers(map, 'topright');
   PaxState.map = map;
 
-  // Gambar polygon zona operasional Halmahera Timur
+  // Gambar batas jangkauan zona aktif secara halus (tidak kotak menutupi citra satelit)
   var zones = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
   for (var i = 0; i < zones.length; i++) {
     var z = zones[i];
-    if (z.polygon && z.polygon.length >= 3) {
-      L.polygon(z.polygon, { color: '#16A34A', weight: 1.5, fillColor: '#16A34A', fillOpacity: 0.06 }).addTo(map).bindTooltip(z.namaZona);
-    }
+    if (z.aturanLuarWilayah === 'TOLAK') continue;
+    L.circle([z.pusatLat, z.pusatLng], {
+      radius: Number(z.radiusKm || 25) * 1000,
+      color: '#22C55E', weight: 1.5, dashArray: '6,6', fillColor: '#22C55E', fillOpacity: 0.02
+    }).addTo(map).bindTooltip(z.namaZona + ' (' + z.radiusKm + ' km)');
   }
 
   // Klik peta untuk memindahkan pin saat memilih lokasi
@@ -283,21 +289,21 @@ function renderPaxBottomSheet() {
 
     sheet.innerHTML =
       '<div class="sheet-handle"></div>' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
-      '<strong style="font-size:15px;">Tentukan Lokasi Perjalanan</strong>' +
-      '<button class="btn btn-sm btn-secondary" onclick="PaxState.step=\'IDLE\';renderPaxBottomSheet();refreshPassengerMapMarkers();">Batal</button></div>' +
-      '<div style="font-size:11.5px;color:var(--green-700);margin-bottom:8px;">Tip: Klik di peta atau geser pin (J / T) untuk memindahkan titik lokasi.</div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">' +
+      '<button class="btn btn-sm btn-secondary" onclick="goToPaxDashboard()">' + svgIcon('back', 14) + ' Dashboard</button>' +
+      '<strong style="font-size:14.5px;flex:1;text-align:right;">Tentukan Lokasi</strong></div>' +
+      '<div style="font-size:11.5px;color:var(--green-700);margin-bottom:8px;">Tip: Klik di peta atau geser pin (J / T). Daftar hanya menampilkan area aktif ter-cover.</div>' +
       '<div class="form-group" style="margin-bottom:8px;">' +
       '<label class="form-label">Lokasi Penjemputan <span style="color:var(--green-600);cursor:pointer;" onclick="PaxState.selectingTarget=\'PICKUP\';renderPaxBottomSheet();">' + (PaxState.selectingTarget === 'PICKUP' ? '(Aktif di Peta)' : '(Klik untuk pilih)') + '</span></label>' +
       '<input id="pax-search-pickup" class="form-input" value="' + escHtml(PaxState.pickup.label) + '" oninput="runPlaceSearch(this.value,\'PICKUP\')" onfocus="PaxState.selectingTarget=\'PICKUP\'"></div>' +
       stopsHtml +
       '<div class="form-group" style="margin-bottom:8px;">' +
       '<label class="form-label">Lokasi Tujuan <span style="color:var(--green-600);cursor:pointer;" onclick="PaxState.selectingTarget=\'TUJUAN\';renderPaxBottomSheet();">' + (PaxState.selectingTarget === 'TUJUAN' ? '(Aktif di Peta)' : '(Klik untuk pilih)') + '</span></label>' +
-      '<input id="pax-search-tujuan" class="form-input" placeholder="Cari tujuan di Halmahera Timur..." value="' + escHtml(PaxState.tujuan ? PaxState.tujuan.label : '') + '" oninput="runPlaceSearch(this.value,\'TUJUAN\')" onfocus="PaxState.selectingTarget=\'TUJUAN\'"></div>' +
+      '<input id="pax-search-tujuan" class="form-input" placeholder="Cari tujuan di area aktif..." value="' + escHtml(PaxState.tujuan ? PaxState.tujuan.label : '') + '" oninput="runPlaceSearch(this.value,\'TUJUAN\')" onfocus="PaxState.selectingTarget=\'TUJUAN\'"></div>' +
       '<div style="display:flex;gap:8px;margin-bottom:8px;">' +
-      '<button class="btn btn-sm btn-outline" onclick="PaxState.selectingTarget=\'STOP\';runPlaceSearch(\'\',\'STOP\');showToast(\'Cari atau klik peta untuk titik pemberhentian\',\'warn\');">+ Titik Pemberhentian</button>' +
-      '<button class="btn btn-sm btn-secondary" onclick="runPlaceSearch(\'\', PaxState.selectingTarget)">Daftar Tempat Haltim</button></div>' +
-      '<div id="pax-place-results" style="max-height:150px;overflow-y:auto;margin-bottom:10px;"></div>' +
+      '<button class="btn btn-sm btn-outline" onclick="PaxState.selectingTarget=\'STOP\';runPlaceSearch(\'\',\'STOP\');showToast(\'Pilih titik pemberhentian dalam area aktif\',\'warn\');">+ Titik Pemberhentian</button>' +
+      '<button class="btn btn-sm btn-secondary" onclick="runPlaceSearch(\'\', PaxState.selectingTarget)">Area Ter-cover</button></div>' +
+      '<div id="pax-place-results" style="max-height:160px;overflow-y:auto;margin-bottom:10px;"></div>' +
       '<button class="btn btn-primary btn-block" onclick="proceedToServiceChoice()">Lanjut Pilih Kendaraan & Tarif</button>';
     runPlaceSearch('', PaxState.selectingTarget);
   } else if (PaxState.step === 'CHOOSE_SERVICE') {
@@ -329,9 +335,10 @@ function renderPaxBottomSheet() {
     var pgEnabled = AppState.bootstrap && AppState.bootstrap.paymentGatewayEnabled;
     sheet.innerHTML =
       '<div class="sheet-handle"></div>' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
-      '<div><strong>Estimasi ' + est.jarakKm + ' km &bull; ~' + est.durasiMenit + ' mnt</strong></div>' +
-      '<button class="btn btn-sm btn-secondary" onclick="PaxState.step=\'PICK_LOC\';renderPaxBottomSheet();refreshPassengerMapMarkers();">Ubah Rute</button></div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;">' +
+      '<button class="btn btn-sm btn-secondary" onclick="PaxState.step=\'PICK_LOC\';renderPaxBottomSheet();refreshPassengerMapMarkers();">' + svgIcon('back', 14) + ' Kembali</button>' +
+      '<strong style="font-size:13px;">' + est.jarakKm + ' km &bull; ~' + est.durasiMenit + ' mnt</strong>' +
+      '<button class="btn btn-sm btn-outline" onclick="goToPaxDashboard()">Dashboard</button></div>' +
       (est.zoneNotice ? '<div class="card" style="background:var(--amber-50);border-color:#FCD34D;padding:8px 10px;font-size:12px;margin-bottom:8px;">' + escHtml(est.zoneNotice) + '</div>' : '') +
       '<div class="pax-bar">' +
       '<div><div style="font-weight:800;font-size:13px;">Jumlah Penumpang Dewasa</div>' +
@@ -457,25 +464,60 @@ function quickSelectFav(idx) {
   proceedToServiceChoice();
 }
 
+function goToPaxDashboard() {
+  PaxState.step = 'IDLE';
+  PaxState.estimate = null;
+  renderPaxBottomSheet();
+  refreshPassengerMapMarkers();
+}
+
+function renderPlaceResultsList(list) {
+  var box = document.getElementById('pax-place-results');
+  if (!box) return;
+  if (!list || list.length === 0) {
+    box.innerHTML = '<div style="font-size:12px;color:var(--slate-500);padding:6px;">Tidak ada titik di dalam area ter-cover. Klik peta langsung untuk menandai lokasi.</div>';
+    return;
+  }
+  var html = '';
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    var distBadge = (item.jarakKm !== undefined) ? (item.jarakKm + ' km') : item.tag;
+    html += '<div style="padding:8px 10px;border-bottom:1px solid var(--slate-100);cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;" ' +
+      'onclick="pickPlaceFromList(' + item.lat + ',' + item.lng + ',\'' + escHtml(item.label).replace(/'/g, '') + '\')">' +
+      '<span style="font-size:12.5px;">' + escHtml(item.label) + '</span>' +
+      '<span class="badge badge-slate">' + escHtml(distBadge) + '</span></div>';
+  }
+  box.innerHTML = html;
+}
+
 function runPlaceSearch(q, target) {
   PaxState.selectingTarget = target;
-  apiCall('searchPlaces', { query: q }).then(function(list) {
-    var box = document.getElementById('pax-place-results');
-    if (!box) return;
-    if (!list || list.length === 0) {
-      box.innerHTML = '<div style="font-size:12px;color:var(--slate-500);padding:6px;">Tidak ditemukan. Klik peta langsung untuk menandai titik.</div>';
-      return;
-    }
-    var html = '';
-    for (var i = 0; i < list.length; i++) {
-      var item = list[i];
-      html += '<div style="padding:8px 10px;border-bottom:1px solid var(--slate-100);cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;" ' +
-        'onclick="pickPlaceFromList(' + item.lat + ',' + item.lng + ',\'' + escHtml(item.label).replace(/'/g, '') + '\')">' +
-        '<span style="font-size:12.5px;">' + escHtml(item.label) + '</span>' +
-        '<span class="badge badge-slate">' + escHtml(item.tag) + '</span></div>';
-    }
-    box.innerHTML = html;
-  }).catch(function() {});
+  var cleanQ = String(q || '').trim().toLowerCase();
+  var key = PaxState.pickup.lat.toFixed(3) + ',' + PaxState.pickup.lng.toFixed(3);
+
+  // 1. Saring instan (0 ms) di browser dari daftar lokasi yang ter-cover area aktif
+  if (PaxState.coveredPlacesKey === key && PaxState.coveredPlaces.length > 0) {
+    var instant = !cleanQ ? PaxState.coveredPlaces : PaxState.coveredPlaces.filter(function(it) {
+      return String(it.label).toLowerCase().indexOf(cleanQ) >= 0 || String(it.tag || '').toLowerCase().indexOf(cleanQ) >= 0;
+    });
+    renderPlaceResultsList(instant);
+    if (cleanQ.length < 3) return;
+  }
+
+  // 2. Debounce 350ms + cegah respons lama menimpa ketikan baru
+  if (PaxState.searchTimer) clearTimeout(PaxState.searchTimer);
+  var seq = ++PaxState.searchSeq;
+  var delay = cleanQ.length >= 3 ? 350 : 0;
+  PaxState.searchTimer = setTimeout(function() {
+    apiCall('searchPlaces', { query: q, refLat: PaxState.pickup.lat, refLng: PaxState.pickup.lng }).then(function(list) {
+      if (seq !== PaxState.searchSeq) return;
+      if (!cleanQ) {
+        PaxState.coveredPlaces = list || [];
+        PaxState.coveredPlacesKey = key;
+      }
+      renderPlaceResultsList(list);
+    }).catch(function() {});
+  }, delay);
 }
 
 function pickPlaceFromList(lat, lng, label) {

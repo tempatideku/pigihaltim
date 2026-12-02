@@ -189,6 +189,11 @@
 
   /* Map-First Workspace (Penumpang & Driver) */
   .map-workspace { position: relative; flex: 1; min-height: 100vh; display: flex; flex-direction: column; }
+  .map-workspace .leaflet-top { top: 62px; }
+  .map-workspace .leaflet-control-layers {
+    border-radius: 10px !important; border: 1px solid var(--slate-200) !important;
+    box-shadow: var(--shadow-md) !important; font-size: 11.5px;
+  }
   .map-canvas { position: absolute; inset: 0; z-index: 1; background: #DCE7DD; }
   .map-top-bar {
     position: absolute; top: 14px; left: 14px; right: 14px; z-index: 500;

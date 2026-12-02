@@ -1,3 +1,3 @@
-# Draft Revisi (`revisi.md`)
+# Log Revisi Aktif
 
-*(Kosong — seluruh revisi telah selesai diterapkan, divalidasi, dan disinkronkan ke Zona Bawah `prd.md`.)*
+Belum ada revisi yang tertunda. Semua revisi sebelumnya telah disinkronkan ke `prd.md`.

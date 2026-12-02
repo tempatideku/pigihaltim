@@ -118,7 +118,7 @@ function apiDispatch(action, payload) {
 
       // --- MAP & ZONE ---
       case 'searchPlaces':
-        return okRes_(mapSearchPlaces_(payload.query, sessionUser));
+        return okRes_(mapSearchPlaces_(payload.query, sessionUser, payload.refLat, payload.refLng));
       case 'estimateTrip':
         requireSession_(sessionUser);
         return okRes_(orderEstimateTrip_(payload));

@@ -273,6 +273,28 @@ function logoutAccount() {
   renderAuthScreen();
 }
 
+function initSatelliteMapLayers(map, switcherPos) {
+  var satImg = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19,
+    attribution: 'Esri Satellite'
+  });
+  var satRoads = L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19
+  });
+  var satLabels = L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19
+  });
+  var satHybrid = L.layerGroup([satImg, satRoads, satLabels]).addTo(map);
+  var osmStreet = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: 'OSM'
+  });
+  L.control.layers({ 'Satelit': satHybrid, 'Peta Jalan': osmStreet }, null, {
+    position: switcherPos || 'topright',
+    collapsed: true
+  }).addTo(map);
+}
+
 // --- VIEW PELACAKAN SHARED TRIP ---
 function renderSharedTripView(trip) {
   var mv = document.getElementById('main-viewport');
@@ -296,7 +318,7 @@ function renderSharedTripView(trip) {
 
   setTimeout(function() {
     var map = L.map('shared-map').setView([trip.pickupLat, trip.pickupLng], 13);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    initSatelliteMapLayers(map, 'topright');
     L.marker([trip.pickupLat, trip.pickupLng]).addTo(map).bindPopup('Penjemputan');
     L.marker([trip.tujuanLat, trip.tujuanLng]).addTo(map).bindPopup('Tujuan');
     if (trip.driver && trip.driver.lat) {

@@ -53,16 +53,18 @@ function initDriverMap() {
   if (DrvState.map) { try { DrvState.map.remove(); } catch (e) {} }
   var lat = (AppState.driverProfile && AppState.driverProfile.latTerakhir) ? AppState.driverProfile.latTerakhir : 0.7069;
   var lng = (AppState.driverProfile && AppState.driverProfile.lngTerakhir) ? AppState.driverProfile.lngTerakhir : 128.2886;
-  var map = L.map('drv-map', { zoomControl: false }).setView([lat, lng], 13);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+  var map = L.map('drv-map', { zoomControl: false }).setView([lat, lng], 14);
+  initSatelliteMapLayers(map, 'topright');
   DrvState.map = map;
 
   var zones = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
   for (var i = 0; i < zones.length; i++) {
     var z = zones[i];
-    if (z.polygon && z.polygon.length >= 3) {
-      L.polygon(z.polygon, { color: '#16A34A', weight: 1.5, fillColor: '#16A34A', fillOpacity: 0.07 }).addTo(map).bindTooltip(z.namaZona);
-    }
+    if (z.aturanLuarWilayah === 'TOLAK') continue;
+    L.circle([z.pusatLat, z.pusatLng], {
+      radius: Number(z.radiusKm || 25) * 1000,
+      color: '#22C55E', weight: 1.5, dashArray: '6,6', fillColor: '#22C55E', fillOpacity: 0.02
+    }).addTo(map).bindTooltip(z.namaZona + ' (' + z.radiusKm + ' km)');
   }
 }
 

@@ -12,6 +12,12 @@ var HALTIM_LANDMARKS = [
   { label: 'RSUD Maba, Halmahera Timur', lat: 0.7024, lng: 128.2831, area: 'Kota Maba' },
   { label: 'Pelabuhan Ferry Maba', lat: 0.6992, lng: 128.2958, area: 'Kota Maba' },
   { label: 'Pasar Rakyat Maba', lat: 0.7088, lng: 128.2865, area: 'Kota Maba' },
+  { label: 'Masjid Agung Kota Maba, Soagimalaha', lat: 0.7112, lng: 128.2914, area: 'Kota Maba' },
+  { label: 'Polres Halmahera Timur, Maba', lat: 0.7048, lng: 128.2852, area: 'Kota Maba' },
+  { label: 'Desa Soagimalaha, Kota Maba', lat: 0.7095, lng: 128.2918, area: 'Kota Maba' },
+  { label: 'Desa Tewil, Kota Maba', lat: 0.7285, lng: 128.3012, area: 'Kota Maba' },
+  { label: 'Desa Maba Sangaji, Kota Maba', lat: 0.6884, lng: 128.2965, area: 'Kota Maba' },
+  { label: 'Desa Wailukum, Kota Maba', lat: 0.7420, lng: 128.2925, area: 'Kota Maba' },
   { label: 'Bandar Udara Buli (Maba Tengah)', lat: 0.8812, lng: 128.2831, area: 'Buli' },
   { label: 'Pelabuhan Buli, Halmahera Timur', lat: 0.8753, lng: 128.2869, area: 'Buli' },
   { label: 'Pasar Buli, Maba Tengah', lat: 0.8721, lng: 128.2815, area: 'Buli' },
@@ -177,36 +183,80 @@ function validateLocationAgainstZones_(lat, lng) {
   };
 }
 
-function mapSearchPlaces_(query, sessionUser) {
+function mapSearchPlaces_(query, sessionUser, refLat, refLng) {
   var q = String(query || '').trim().toLowerCase();
+  var rLat = Number(refLat || 0.7069);
+  var rLng = Number(refLng || 128.2886);
+  var refEval = validateLocationAgainstZones_(rLat, rLng);
+  var activeZone = refEval.zone || {};
+  var maxRadiusKm = Number(activeZone.radiusKm || 25);
+  var zLat = Number(activeZone.pusatLat || rLat);
+  var zLng = Number(activeZone.pusatLng || rLng);
   var results = [];
+  var seenLabels = {};
 
-  // 1. Lokasi Tersimpan milik user (Rumah, Kantor, Favorit)
+  function pushIfCovered(label, lat, lng, tag) {
+    var nLat = Number(lat);
+    var nLng = Number(lng);
+    if (!nLat || !nLng) return;
+    if (seenLabels[label]) return;
+
+    var distFromRef = haversineKm_(rLat, rLng, nLat, nLng);
+    var distFromZone = haversineKm_(zLat, zLng, nLat, nLng);
+    var destEval = validateLocationAgainstZones_(nLat, nLng);
+
+    // Hanya tampilkan lokasi yang masih dalam jangkauan radius aktif (misal 25 km) & tidak ditolak zona
+    if (distFromZone > maxRadiusKm && distFromRef > maxRadiusKm) return;
+    if (!destEval.insideAny && destEval.zone && destEval.zone.aturanLuarWilayah === 'TOLAK') return;
+    if (destEval.insideAny && destEval.zone && destEval.zone.aturanLuarWilayah === 'TOLAK' && activeZone.zonaId && destEval.zone.zonaId !== activeZone.zonaId) return;
+
+    seenLabels[label] = true;
+    results.push({
+      label: label,
+      lat: nLat,
+      lng: nLng,
+      tag: tag,
+      jarakKm: Math.round(distFromRef * 10) / 10
+    });
+  }
+
+  // 1. Lokasi Tersimpan milik user (Rumah, Kantor, Favorit) dalam cakupan radius aktif
   if (sessionUser) {
     if (sessionUser.alamatRumah && sessionUser.alamatRumah.label) {
-      results.push({ label: 'Rumah: ' + sessionUser.alamatRumah.label, lat: sessionUser.alamatRumah.lat, lng: sessionUser.alamatRumah.lng, tag: 'Rumah' });
+      var lblHome = 'Rumah: ' + sessionUser.alamatRumah.label;
+      if (!q || lblHome.toLowerCase().indexOf(q) >= 0) {
+        pushIfCovered(lblHome, sessionUser.alamatRumah.lat, sessionUser.alamatRumah.lng, 'Rumah');
+      }
     }
     if (sessionUser.alamatKantor && sessionUser.alamatKantor.label) {
-      results.push({ label: 'Kantor: ' + sessionUser.alamatKantor.label, lat: sessionUser.alamatKantor.lat, lng: sessionUser.alamatKantor.lng, tag: 'Kantor' });
+      var lblOff = 'Kantor: ' + sessionUser.alamatKantor.label;
+      if (!q || lblOff.toLowerCase().indexOf(q) >= 0) {
+        pushIfCovered(lblOff, sessionUser.alamatKantor.lat, sessionUser.alamatKantor.lng, 'Kantor');
+      }
     }
     var favs = sessionUser.lokasiFavorit || [];
     for (var f = 0; f < favs.length; f++) {
-      results.push({ label: favs[f].label, lat: favs[f].lat, lng: favs[f].lng, tag: 'Favorit' });
+      if (!q || String(favs[f].label).toLowerCase().indexOf(q) >= 0) {
+        pushIfCovered(favs[f].label, favs[f].lat, favs[f].lng, 'Favorit');
+      }
     }
   }
 
-  // 2. Landmark Halmahera Timur
+  // 2. Landmark Halmahera Timur yang ter-cover area aktif
   for (var i = 0; i < HALTIM_LANDMARKS.length; i++) {
     var lm = HALTIM_LANDMARKS[i];
     if (!q || lm.label.toLowerCase().indexOf(q) >= 0 || lm.area.toLowerCase().indexOf(q) >= 0) {
-      results.push({ label: lm.label, lat: lm.lat, lng: lm.lng, tag: lm.area });
+      pushIfCovered(lm.label, lm.lat, lm.lng, lm.area);
     }
   }
 
-  // 3. Pencarian dinamis Nominatim OpenStreetMap jika query >= 3 karakter
+  // 3. Pencarian dinamis Nominatim OpenStreetMap berbatas area aktif jika query >= 3 karakter
   if (q.length >= 3) {
     try {
-      var nomUrl = 'https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=id&q=' + encodeURIComponent(query + ' Halmahera Timur');
+      var dDeg = Math.max(0.2, maxRadiusKm / 111);
+      var viewbox = (zLng - dDeg) + ',' + (zLat + dDeg) + ',' + (zLng + dDeg) + ',' + (zLat - dDeg);
+      var nomUrl = 'https://nominatim.openstreetmap.org/search?format=json&limit=8&countrycodes=id&viewbox=' +
+        encodeURIComponent(viewbox) + '&bounded=1&q=' + encodeURIComponent(query);
       var resp = UrlFetchApp.fetch(nomUrl, {
         headers: { 'User-Agent': 'PigiHaltimAppsScript/1.0' },
         muteHttpExceptions: true
@@ -214,12 +264,7 @@ function mapSearchPlaces_(query, sessionUser) {
       if (resp.getResponseCode() === 200) {
         var arr = JSON.parse(resp.getContentText());
         for (var j = 0; j < arr.length; j++) {
-          results.push({
-            label: arr[j].display_name,
-            lat: Number(arr[j].lat),
-            lng: Number(arr[j].lon),
-            tag: 'Peta OSM'
-          });
+          pushIfCovered(arr[j].display_name, arr[j].lat, arr[j].lon, 'Peta');
         }
       }
     } catch (e) {
@@ -227,6 +272,7 @@ function mapSearchPlaces_(query, sessionUser) {
     }
   }
 
+  results.sort(function(a, b) { return a.jarakKm - b.jarakKm; });
   return results.slice(0, 15);
 }
 

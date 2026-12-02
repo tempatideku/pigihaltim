@@ -193,7 +193,7 @@ function renderAdmOverview(data) {
   setTimeout(function() {
     if (AdmState.monMap) { try { AdmState.monMap.remove(); } catch (e) {} }
     var map = L.map('adm-mon-map').setView([0.75, 128.28], 10);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    initSatelliteMapLayers(map, 'topright');
     AdmState.monMap = map;
 
     // Kontrol Legenda Keterangan Ikon di dalam Peta
@@ -611,7 +611,7 @@ function openZoneModal(idx) {
 
   setTimeout(function() {
     var m = L.map('zone-editor-map').setView([z.pusatLat, z.pusatLng], 10);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(m);
+    initSatelliteMapLayers(m, 'topright');
     AdmState.zoneEditorMap = m;
     AdmState.zonePolyLayer = null;
     redrawZoneEditorPoly();

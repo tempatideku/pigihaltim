@@ -386,10 +386,13 @@ function mapGetNearbyDrivers_(payload) {
 
     if (!userRow || String(userRow[COL.USERS.STATUS_AKUN]) !== 'AKTIF') continue;
     if (statusReg !== 'DISETUJUI' || statusOnline !== 'ONLINE') continue;
+    if (!dLat || !dLng) continue;
+    var drvZone = validateLocationAgainstZones_(dLat, dLng);
+    if (!drvZone || !drvZone.insideAny || (drvZone.zone && drvZone.zone.aturanLuarWilayah === 'TOLAK')) continue;
     if (serviceId && srvId !== serviceId) continue;
     if (cap < jumlahDewasa) continue;
 
-    var distKm = (dLat && dLng) ? haversineKm_(lat, lng, dLat, dLng) : 0;
+    var distKm = haversineKm_(lat, lng, dLat, dLng);
     nearby.push({
       driverId: String(d[COL.DRIVER_PROFILES.DRIVER_ID]),
       serviceId: srvId,

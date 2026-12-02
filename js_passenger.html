@@ -63,15 +63,17 @@ function renderPassengerShell() {
   mv.innerHTML =
     '<div class="mobile-stage"><div class="mobile-shell">' +
     '<div class="map-workspace">' +
-    '<div id="pax-map" class="map-canvas"></div>' +
     '<div class="map-top-bar">' +
     '<button class="btn-icon" title="Menu" onclick="openPaxDrawer()">' + svgIcon('menu', 19) + '</button>' +
-    '<div class="zone-chip" id="pax-zone-chip"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span>Halmahera Timur</span></div>' +
+    '<div class="zone-chip" id="pax-zone-chip"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span>PIGI HALTIM &bull; Kota Maba</span></div>' +
     '<div style="display:flex;gap:6px;">' +
     '<button class="btn-icon" title="Kunci GPS Saya" onclick="detectPassengerGps(true)">' + svgIcon('gps', 18) + '</button>' +
     '<button class="btn-icon notif-badge-wrap" title="Notifikasi" onclick="openNotificationsSubpage()">' + svgIcon('bell', 18) + '</button>' +
     '</div></div>' +
+    '<div class="map-body-stage">' +
+    '<div id="pax-map" class="map-canvas"></div>' +
     '<div id="pax-bottom-sheet" class="bottom-sheet"></div>' +
+    '</div>' +
     '</div>' +
     '<div id="pax-drawer" class="drawer-backdrop hidden" onclick="if(event.target===this)closePaxDrawer()"></div>' +
     '<div id="pax-subpage" class="subpage-wrap hidden"></div>' +
@@ -147,8 +149,8 @@ function detectPassengerGps(manualTrigger) {
     refreshNearbyDriversOnMap();
     return;
   }
-  if (manualTrigger) showToast('Mengunci koordinat GPS Anda...', '');
-  navigator.geolocation.getCurrentPosition(
+  if (manualTrigger) showToast('Mengambil koordinat GPS terbaru Anda...', '');
+  getLatestDevicePosition(
     function(pos) {
       var lat = Math.round(pos.coords.latitude * 100000) / 100000;
       var lng = Math.round(pos.coords.longitude * 100000) / 100000;
@@ -160,22 +162,22 @@ function detectPassengerGps(manualTrigger) {
       PaxState.coveredPlacesKey = '';
       PaxState.previewRoute = null;
       if (PaxState.map) {
-        PaxState.map.setView([lat, lng], 14);
+        PaxState.map.invalidateSize();
+        PaxState.map.setView([lat, lng], 15);
         drawPassengerZoneRing();
       }
       if (PaxState.step === 'PICK_LOC' || PaxState.step === 'IDLE') renderPaxBottomSheet();
       refreshPassengerMapMarkers();
       refreshNearbyDriversOnMap();
-      if (manualTrigger) showToast('Titik jemput dikunci di koordinat GPS Anda.', 'success');
+      if (manualTrigger) showToast('Titik jemput dikunci di koordinat GPS terbaru.', 'success');
     },
     function() {
       PaxState.gpsLocked = false;
       PaxState.gpsStatus = 'GPS belum terkunci';
-      if (manualTrigger) showToast('Aktifkan izin GPS perangkat agar titik jemput terkunci otomatis.', 'warn');
-      if (PaxState.step === 'PICK_LOC') renderPaxBottomSheet();
+      showToast('Aktifkan izin GPS perangkat agar lokasi terbaru terbaca.', 'warn');
+      if (PaxState.step === 'PICK_LOC' || PaxState.step === 'IDLE') renderPaxBottomSheet();
       refreshNearbyDriversOnMap();
-    },
-    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+    }
   );
 }
 

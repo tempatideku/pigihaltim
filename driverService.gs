@@ -140,12 +140,42 @@ function driverRegisterOnline_(payload) {
   }
 }
 
+function checkDriverCoverageRadius_(lat, lng) {
+  var nLat = Number(lat || 0);
+  var nLng = Number(lng || 0);
+  if (!nLat || !nLng) {
+    return {
+      allowed: false,
+      zoneName: 'Halmahera Timur',
+      radiusKm: 25,
+      distanceKm: 0,
+      reason: 'Koordinat GPS driver belum terbaca.'
+    };
+  }
+  var zEval = validateLocationAgainstZones_(nLat, nLng);
+  var z = zEval && zEval.zone ? zEval.zone : {};
+  var maxRad = Number(z.radiusKm || 25);
+  var distKm = Number(zEval.distanceFromCenterKm !== undefined ? zEval.distanceFromCenterKm : haversineKm_(nLat, nLng, Number(z.pusatLat || 0.7069), Number(z.pusatLng || 128.2886)));
+  var allowed = Boolean(zEval.insideAny && z.aturanLuarWilayah !== 'TOLAK' && distKm <= maxRad);
+  return {
+    allowed: allowed,
+    eval: zEval,
+    zoneName: z.namaZona || 'Area Operasional',
+    radiusKm: maxRad,
+    distanceKm: Math.round(distKm * 10) / 10,
+    reason: allowed ? '' : ('Lokasi Anda (' + (Math.round(distKm * 10) / 10) + ' km dari ' + (z.namaZona || 'zona aktif') + ') berada di luar radius cakupan ' + maxRad + ' km.')
+  };
+}
+
 function driverGetDashboard_(sessionUser) {
   var profile = getDriverProfileByUserId_(sessionUser.userId);
   if (!profile) throw new Error('Profil driver tidak ditemukan.');
   var activeOrder = orderGetActiveForUser_(sessionUser);
   var zones = getActiveZones_();
-  var zoneEval = validateLocationAgainstZones_(profile.latTerakhir || 0.7069, profile.lngTerakhir || 128.2886);
+  var cov = checkDriverCoverageRadius_(profile.latTerakhir, profile.lngTerakhir);
+  var zoneEval = cov.eval || validateLocationAgainstZones_(0.7069, 128.2886);
+  zoneEval.insideCoverage = cov.allowed;
+  zoneEval.outsideCoverageReason = cov.reason;
 
   // Ambil riwayat penilaian penumpang
   var ordRows = getAllRows_(SHEET_NAMES.ORDERS);
@@ -224,7 +254,15 @@ function driverToggleOnline_(sessionUser, payload) {
   }
 
   var targetStatus = payload.online ? 'ONLINE' : 'OFFLINE';
+  var sheet = getDb().getSheetByName(SHEET_NAMES.DRIVER_PROFILES);
+  var checkLat = Number(payload.lat || profile.latTerakhir || 0);
+  var checkLng = Number(payload.lng || profile.lngTerakhir || 0);
+
   if (targetStatus === 'ONLINE') {
+    var cov = checkDriverCoverageRadius_(checkLat, checkLng);
+    if (!cov.allowed) {
+      throw new Error(cov.reason || 'Anda berada di luar radius operasional sistem. Status Online tidak dapat diaktifkan.');
+    }
     var settings = getSettingsMap_();
     var minCredit = Number(settings.MIN_DRIVER_CREDIT || -50000);
     if (sessionUser.saldoDompet < minCredit) {
@@ -232,12 +270,15 @@ function driverToggleOnline_(sessionUser, payload) {
     }
   }
 
-  var sheet = getDb().getSheetByName(SHEET_NAMES.DRIVER_PROFILES);
   sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.STATUS_ONLINE + 1).setValue(targetStatus);
   if (payload.lat && payload.lng) {
+    var zCov = checkDriverCoverageRadius_(payload.lat, payload.lng);
     sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.LAT_TERAKHIR + 1).setValue(Number(payload.lat));
     sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.LNG_TERAKHIR + 1).setValue(Number(payload.lng));
     sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.LAST_LOCATION_AT + 1).setValue(new Date().toISOString());
+    if (zCov.eval && zCov.eval.zone) {
+      sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.ZONA_AKTIF_ID + 1).setValue(zCov.eval.zone.zonaId);
+    }
   }
   sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.UPDATED_AT + 1).setValue(new Date().toISOString());
   return getDriverProfileByUserId_(sessionUser.userId);
@@ -250,7 +291,11 @@ function driverUpdateLocation_(sessionUser, payload) {
   var lng = Number(payload.lng);
   if (!lat || !lng) return profile;
 
-  var zoneEval = validateLocationAgainstZones_(lat, lng);
+  var cov = checkDriverCoverageRadius_(lat, lng);
+  var zoneEval = cov.eval || validateLocationAgainstZones_(lat, lng);
+  zoneEval.insideCoverage = cov.allowed;
+  zoneEval.outsideCoverageReason = cov.reason;
+
   var sheet = getDb().getSheetByName(SHEET_NAMES.DRIVER_PROFILES);
   var now = new Date().toISOString();
   sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.LAT_TERAKHIR + 1).setValue(lat);
@@ -259,7 +304,10 @@ function driverUpdateLocation_(sessionUser, payload) {
   if (zoneEval && zoneEval.zone) {
     sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.ZONA_AKTIF_ID + 1).setValue(zoneEval.zone.zonaId);
   }
-  return { lat: lat, lng: lng, zone: zoneEval };
+  if (!cov.allowed && profile.statusOnline === 'ONLINE') {
+    sheet.getRange(profile.rowNum, COL.DRIVER_PROFILES.STATUS_ONLINE + 1).setValue('OFFLINE');
+  }
+  return { lat: lat, lng: lng, zone: zoneEval, insideCoverage: cov.allowed, outsideCoverageReason: cov.reason };
 }
 
 function driverPollIncomingOrders_(sessionUser) {
@@ -267,6 +315,8 @@ function driverPollIncomingOrders_(sessionUser) {
   if (!profile || profile.statusPendaftaran !== 'DISETUJUI' || profile.statusOnline !== 'ONLINE') {
     return [];
   }
+  var cov = checkDriverCoverageRadius_(profile.latTerakhir, profile.lngTerakhir);
+  if (!cov.allowed) return [];
   // Jika sudah ada order aktif, jangan tawarkan order baru
   var active = orderGetActiveForUser_(sessionUser);
   if (active) return [];

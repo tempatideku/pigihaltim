@@ -344,6 +344,28 @@ function fetchRoadRouteGeometry(points) {
   });
 }
 
+function getLatestDevicePosition(onSuccess, onFail) {
+  if (!navigator.geolocation) {
+    if (onFail) onFail({ code: 0, message: 'Geolocation not supported' });
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(
+    function(pos) { if (onSuccess) onSuccess(pos); },
+    function(err) {
+      if (err && err.code === 1) {
+        if (onFail) onFail(err);
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        function(pos2) { if (onSuccess) onSuccess(pos2); },
+        function(err2) { if (onFail) onFail(err2); },
+        { enableHighAccuracy: false, timeout: 7000, maximumAge: 15000 }
+      );
+    },
+    { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
+  );
+}
+
 // --- VIEW PELACAKAN SHARED TRIP ---
 function renderSharedTripView(trip) {
   var mv = document.getElementById('main-viewport');

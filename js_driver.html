@@ -13,6 +13,10 @@ var DrvState = {
   dashboard: null,
   offers: [],
   offerCountdownTimer: null,
+  gpsReady: false,
+  insideCoverage: true,
+  outsideReason: '',
+  coverageBounds: null,
   pickupRoute: null,
   deliveryRoute: null,
   pickupRouteSeq: 0,
@@ -23,8 +27,12 @@ var DrvState = {
 };
 
 function initDriverMode() {
+  DrvState.gpsReady = false;
+  DrvState.insideCoverage = true;
+  DrvState.outsideReason = '';
   renderDriverShell();
   refreshDriverDashboard();
+  detectDriverGps(false);
   AppState.pollTimer = setInterval(function() {
     if (AppState.user && AppState.user.role === 'DRIVER') {
       pollDriverUpdates();
@@ -37,15 +45,18 @@ function renderDriverShell() {
   mv.innerHTML =
     '<div class="mobile-stage"><div class="mobile-shell">' +
     '<div class="map-workspace">' +
-    '<div id="drv-map" class="map-canvas"></div>' +
     '<div class="map-top-bar">' +
-    '<button class="btn-icon" onclick="openDriverDrawer()">' + svgIcon('menu', 19) + '</button>' +
+    '<button class="btn-icon" title="Menu" onclick="openDriverDrawer()">' + svgIcon('menu', 19) + '</button>' +
     '<div class="zone-chip" id="drv-zone-chip"><img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span>Memuat Driver...</span></div>' +
     '<div style="display:flex;gap:6px;">' +
     '<button class="btn-icon" title="Update GPS" onclick="detectDriverGps(true)">' + svgIcon('gps', 18) + '</button>' +
     '<button class="btn-icon" title="Notifikasi" onclick="openNotificationsSubpage()">' + svgIcon('bell', 18) + '</button>' +
     '</div></div>' +
+    '<div class="map-body-stage">' +
+    '<div id="drv-map" class="map-canvas"></div>' +
+    '<div id="drv-area-lock" class="map-area-lock-overlay hidden"></div>' +
     '<div id="drv-bottom-sheet" class="bottom-sheet"></div>' +
+    '</div>' +
     '</div>' +
     '<div id="drv-drawer" class="drawer-backdrop hidden" onclick="if(event.target===this)closeDriverDrawer()"></div>' +
     '<div id="drv-subpage" class="subpage-wrap hidden"></div>' +
@@ -54,18 +65,55 @@ function renderDriverShell() {
   initDriverMap();
 }
 
+function getDriverOperationalZones() {
+  var all = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
+  var active = [];
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].aturanLuarWilayah !== 'TOLAK') active.push(all[i]);
+  }
+  return active;
+}
+
+function computeDriverCoverageBounds() {
+  var zones = getDriverOperationalZones();
+  if (zones.length === 0) {
+    return L.latLngBounds([[0.50, 128.02], [1.26, 128.50]]);
+  }
+  var pts = [];
+  for (var i = 0; i < zones.length; i++) {
+    var z = zones[i];
+    var rDeg = Number(z.radiusKm || 25) / 111;
+    pts.push([Number(z.pusatLat) - rDeg, Number(z.pusatLng) - rDeg]);
+    pts.push([Number(z.pusatLat) + rDeg, Number(z.pusatLng) + rDeg]);
+  }
+  return L.latLngBounds(pts);
+}
+
 function initDriverMap() {
   if (DrvState.map) { try { DrvState.map.remove(); } catch (e) {} }
-  var lat = (AppState.driverProfile && AppState.driverProfile.latTerakhir) ? AppState.driverProfile.latTerakhir : 0.7069;
-  var lng = (AppState.driverProfile && AppState.driverProfile.lngTerakhir) ? AppState.driverProfile.lngTerakhir : 128.2886;
-  var map = L.map('drv-map', { zoomControl: false }).setView([lat, lng], 14);
+  var covBounds = computeDriverCoverageBounds();
+  DrvState.coverageBounds = covBounds;
+  var zones = getDriverOperationalZones();
+  var defLat = zones.length > 0 ? Number(zones[0].pusatLat || 0.7069) : 0.7069;
+  var defLng = zones.length > 0 ? Number(zones[0].pusatLng || 128.2886) : 128.2886;
+
+  var pLat = (AppState.driverProfile && AppState.driverProfile.latTerakhir) ? Number(AppState.driverProfile.latTerakhir) : defLat;
+  var pLng = (AppState.driverProfile && AppState.driverProfile.lngTerakhir) ? Number(AppState.driverProfile.lngTerakhir) : defLng;
+  var startInside = covBounds.contains([pLat, pLng]);
+  var viewLat = startInside ? pLat : defLat;
+  var viewLng = startInside ? pLng : defLng;
+
+  var map = L.map('drv-map', {
+    zoomControl: false,
+    maxBounds: covBounds.pad(0.12),
+    maxBoundsViscosity: 1.0,
+    minZoom: 10
+  }).setView([viewLat, viewLng], startInside ? 14 : 12);
   initSatelliteMapLayers(map, 'topright');
   DrvState.map = map;
 
-  var zones = (AppState.bootstrap && AppState.bootstrap.zones) ? AppState.bootstrap.zones : [];
   for (var i = 0; i < zones.length; i++) {
     var z = zones[i];
-    if (z.aturanLuarWilayah === 'TOLAK') continue;
     L.circle([z.pusatLat, z.pusatLng], {
       radius: Number(z.radiusKm || 25) * 1000,
       color: '#22C55E', weight: 1.5, dashArray: '6,6', fillColor: '#22C55E', fillOpacity: 0.02
@@ -73,11 +121,18 @@ function initDriverMap() {
   }
 }
 
+function applyDriverCoverageStateFromServer(zoneEval) {
+  if (!zoneEval) return;
+  DrvState.insideCoverage = (zoneEval.insideCoverage !== undefined) ? Boolean(zoneEval.insideCoverage) : Boolean(zoneEval.insideAny && zoneEval.zone && zoneEval.zone.aturanLuarWilayah !== 'TOLAK');
+  DrvState.outsideReason = zoneEval.outsideCoverageReason || (DrvState.insideCoverage ? '' : 'Lokasi GPS Anda di luar radius wilayah operasi sistem.');
+}
+
 function refreshDriverDashboard() {
   apiCall('getDriverDashboard', {}).then(function(dash) {
     DrvState.dashboard = dash;
     AppState.user = dash.user;
     AppState.driverProfile = dash.profile;
+    applyDriverCoverageStateFromServer(dash.currentZone);
     renderDriverBottomSheet();
     refreshDriverMapLayers();
     pollDriverUpdates();
@@ -85,20 +140,48 @@ function refreshDriverDashboard() {
 }
 
 function detectDriverGps(toastFeedback) {
-  if (!navigator.geolocation) return;
-  navigator.geolocation.getCurrentPosition(function(pos) {
+  if (!navigator.geolocation) {
+    DrvState.gpsReady = false;
+    DrvState.insideCoverage = false;
+    DrvState.outsideReason = 'Browser tidak mendukung GPS. Menu peta & area membutuhkan GPS di wilayah operasi.';
+    renderDriverBottomSheet();
+    refreshDriverMapLayers();
+    if (toastFeedback) showToast('Browser tidak mendukung GPS.', 'warn');
+    return;
+  }
+  if (toastFeedback) showToast('Mengambil koordinat GPS driver terbaru...', '');
+  getLatestDevicePosition(function(pos) {
     apiCall('updateDriverLocation', { lat: pos.coords.latitude, lng: pos.coords.longitude }).then(function(res) {
+      DrvState.gpsReady = true;
       if (AppState.driverProfile) {
         AppState.driverProfile.latTerakhir = res.lat;
         AppState.driverProfile.lngTerakhir = res.lng;
+        if (!res.insideCoverage && AppState.driverProfile.statusOnline === 'ONLINE') {
+          AppState.driverProfile.statusOnline = 'OFFLINE';
+        }
       }
-      if (DrvState.map) DrvState.map.setView([res.lat, res.lng], 14);
+      applyDriverCoverageStateFromServer(res.zone || { insideCoverage: res.insideCoverage, outsideCoverageReason: res.outsideCoverageReason });
+      if (DrvState.map) {
+        DrvState.map.invalidateSize();
+        if (DrvState.coverageBounds && DrvState.coverageBounds.contains([res.lat, res.lng])) {
+          DrvState.map.setView([res.lat, res.lng], 15);
+        }
+      }
+      renderDriverBottomSheet();
       refreshDriverMapLayers();
-      if (toastFeedback) showToast('Lokasi GPS driver diperbarui.', 'success');
+      if (toastFeedback) {
+        showToast(DrvState.insideCoverage ? 'GPS driver diperbarui di dalam area operasi.' : DrvState.outsideReason, DrvState.insideCoverage ? 'success' : 'warn');
+      }
     }).catch(function() {});
   }, function() {
-    if (toastFeedback) showToast('GPS tidak diizinkan browser. Posisi menggunakan lokasi terakhir.', 'warn');
-  }, { enableHighAccuracy: true, timeout: 6000 });
+    DrvState.gpsReady = false;
+    if (DrvState.dashboard && DrvState.dashboard.currentZone) {
+      applyDriverCoverageStateFromServer(DrvState.dashboard.currentZone);
+    }
+    showToast('GPS tidak diizinkan browser. Aktifkan GPS agar posisi driver terbaru terbaca.', 'warn');
+    renderDriverBottomSheet();
+    refreshDriverMapLayers();
+  });
 }
 
 function fitDriverRouteBounds(map, routeKey) {
@@ -123,16 +206,49 @@ function refreshDriverMapLayers() {
   if (DrvState.markers.pickupRouteLine) { map.removeLayer(DrvState.markers.pickupRouteLine); DrvState.markers.pickupRouteLine = null; }
   if (DrvState.markers.routeLine) { map.removeLayer(DrvState.markers.routeLine); DrvState.markers.routeLine = null; }
 
-  var drvLat = Number(p.latTerakhir || 0.7069);
-  var drvLng = Number(p.lngTerakhir || 128.2886);
-  var drvIcon = L.divIcon({
-    html: '<div style="background:#16A34A;color:#fff;width:32px;height:32px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">' + svgIcon('car', 16) + '</div>',
-    className: '', iconSize: [32, 32], iconAnchor: [16, 16]
-  });
-  DrvState.markers.driver = L.marker([drvLat, drvLng], { icon: drvIcon }).addTo(map);
+  var drvLat = Number(p.latTerakhir || 0);
+  var drvLng = Number(p.lngTerakhir || 0);
+  var withinBounds = (drvLat && drvLng && DrvState.coverageBounds) ? DrvState.coverageBounds.contains([drvLat, drvLng]) : false;
+  if (withinBounds) {
+    var drvIcon = L.divIcon({
+      html: '<div style="background:#16A34A;color:#fff;width:32px;height:32px;border-radius:50%;border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">' + svgIcon('car', 16) + '</div>',
+      className: '', iconSize: [32, 32], iconAnchor: [16, 16]
+    });
+    DrvState.markers.driver = L.marker([drvLat, drvLng], { icon: drvIcon }).addTo(map);
+  }
+
+  var lockEl = document.getElementById('drv-area-lock');
+  var isApproved = p.statusPendaftaran === 'DISETUJUI';
+  if (isApproved && !DrvState.insideCoverage) {
+    if (map.dragging) map.dragging.disable();
+    if (map.touchZoom) map.touchZoom.disable();
+    if (map.doubleClickZoom) map.doubleClickZoom.disable();
+    if (map.scrollWheelZoom) map.scrollWheelZoom.disable();
+    if (lockEl) {
+      lockEl.classList.remove('hidden');
+      lockEl.innerHTML =
+        '<div class="map-area-lock-card">' +
+        '<span class="badge badge-red" style="margin-bottom:8px;">DI LUAR WILAYAH OPERASI</span>' +
+        '<div style="font-weight:800;font-size:14.5px;margin-bottom:6px;">Menu Maps &amp; Area Terkunci</div>' +
+        '<p style="font-size:12px;color:var(--slate-700);margin:0 0 12px;">' + escHtml(DrvState.outsideReason || 'Lokasi Anda berada di luar radius cakupan operasi sistem PIGI HALTIM.') + '</p>' +
+        '<button class="btn btn-primary btn-sm btn-block" onclick="detectDriverGps(true)">Periksa Ulang GPS Saya</button>' +
+        '</div>';
+    }
+  } else {
+    if (map.dragging) map.dragging.enable();
+    if (map.touchZoom) map.touchZoom.enable();
+    if (map.doubleClickZoom) map.doubleClickZoom.enable();
+    if (map.scrollWheelZoom) map.scrollWheelZoom.enable();
+    if (lockEl) {
+      lockEl.classList.add('hidden');
+      lockEl.innerHTML = '';
+    }
+  }
 
   var active = DrvState.dashboard && DrvState.dashboard.activeOrder;
-  var targetOrder = (active && active.order) ? active.order : (DrvState.offers && DrvState.offers.length > 0 ? DrvState.offers[0] : null);
+  var targetOrder = (isApproved && DrvState.insideCoverage)
+    ? ((active && active.order) ? active.order : (DrvState.offers && DrvState.offers.length > 0 ? DrvState.offers[0] : null))
+    : null;
   if (targetOrder) {
     var o = targetOrder;
     var jPin = L.divIcon({
@@ -185,7 +301,9 @@ function refreshDriverMapLayers() {
   var chip = document.getElementById('drv-zone-chip');
   if (chip && DrvState.dashboard) {
     var zName = (DrvState.dashboard.currentZone && DrvState.dashboard.currentZone.zone) ? DrvState.dashboard.currentZone.zone.namaZona : 'Halmahera Timur';
-    chip.innerHTML = '<img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span class="zone-dot" style="background:' + (p.statusOnline === 'ONLINE' ? '#16A34A' : '#94A3B8') + ';"></span><span>' + escHtml(p.statusOnline) + ' &bull; ' + escHtml(zName) + '</span>';
+    var dotColor = !DrvState.insideCoverage ? '#DC2626' : (p.statusOnline === 'ONLINE' ? '#16A34A' : '#94A3B8');
+    var chipTxt = !DrvState.insideCoverage ? 'DI LUAR AREA' : (escHtml(p.statusOnline) + ' &bull; ' + escHtml(zName));
+    chip.innerHTML = '<img class="header-crest-sm" src="' + escHtml(getHaltimLogoSrc()) + '" alt="Logo"><span class="zone-dot" style="background:' + dotColor + ';"></span><span>' + chipTxt + '</span>';
   }
 }
 
@@ -197,8 +315,13 @@ function pollDriverUpdates() {
     DrvState.dashboard = dash;
     AppState.user = dash.user;
     AppState.driverProfile = dash.profile;
+    applyDriverCoverageStateFromServer(dash.currentZone);
 
-    if (dash.activeOrder) {
+    if (!DrvState.insideCoverage) {
+      DrvState.offers = [];
+      renderDriverBottomSheet();
+      refreshDriverMapLayers();
+    } else if (dash.activeOrder) {
       DrvState.offers = [];
       renderDriverBottomSheet();
       refreshDriverMapLayers();
@@ -319,18 +442,26 @@ function renderDriverBottomSheet() {
 
   // 4. Dashboard Idle Online/Offline Driver
   var isOnline = p.statusOnline === 'ONLINE';
-  var zInfo = (dash.currentZone && dash.currentZone.zone) ? dash.currentZone.zone.namaZona : 'Halmahera Timur';
+  var canOnline = DrvState.insideCoverage;
+  var zInfo = !canOnline ? 'Di Luar Cakupan' : ((dash.currentZone && dash.currentZone.zone) ? dash.currentZone.zone.namaZona : 'Halmahera Timur');
+  var badgeHtml = !canOnline
+    ? '<span class="badge badge-red">DI LUAR AREA</span>'
+    : '<span class="badge ' + (isOnline ? 'badge-green' : 'badge-slate') + '">' + escHtml(p.statusOnline) + '</span>';
+  var areaNoticeHtml = (!canOnline && !isOnline)
+    ? '<div class="card" style="background:var(--red-50);border-color:#FECACA;color:var(--red-600);padding:8px 10px;font-size:12px;margin-bottom:8px;">' + escHtml(DrvState.outsideReason || 'Anda berada di luar radius area operasi sistem. Menu Online terkunci.') + '</div>'
+    : '';
   sheet.innerHTML =
     '<div class="sheet-handle"></div>' +
     '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
     '<div><div style="font-weight:800;font-size:15px;">' + escHtml(u.namaLengkap) + '</div>' +
     '<div style="font-size:12px;color:var(--slate-500);">' + escHtml(p.merekTipe) + ' &bull; ' + escHtml(p.nomorPolisi) + ' (Maks ' + p.kapasitasDewasa + ' org)</div></div>' +
-    '<span class="badge ' + (isOnline ? 'badge-green' : 'badge-slate') + '">' + escHtml(p.statusOnline) + '</span></div>' +
+    badgeHtml + '</div>' +
+    areaNoticeHtml +
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">' +
     '<div class="card" style="margin:0;padding:10px;"><div style="font-size:11px;color:var(--slate-500);">Saldo Kredit Driver</div><strong style="font-size:15px;color:var(--green-700);">' + formatRp(u.saldoDompet) + '</strong></div>' +
     '<div class="card" style="margin:0;padding:10px;"><div style="font-size:11px;color:var(--slate-500);">Area & Rating</div><strong style="font-size:13px;">' + escHtml(zInfo) + ' &bull; ' + p.ratingRata + ' ★</strong></div></div>' +
-    '<button class="btn ' + (isOnline ? 'btn-danger' : 'btn-primary') + ' btn-block" onclick="toggleDriverStatus(' + (!isOnline) + ')">' +
-    (isOnline ? 'Matikan Status (Go Offline)' : 'Aktifkan Status (Go Online)') + '</button>';
+    '<button class="btn ' + (isOnline ? 'btn-danger' : 'btn-primary') + ' btn-block" ' + ((!isOnline && !canOnline) ? 'disabled' : '') + ' onclick="toggleDriverStatus(' + (!isOnline) + ')">' +
+    (isOnline ? 'Matikan Status (Go Offline)' : (canOnline ? 'Aktifkan Status (Go Online)' : 'Go Online Terkunci (Di Luar Area)')) + '</button>';
 }
 
 function submitDriverDocFix() {
@@ -346,6 +477,10 @@ function submitDriverDocFix() {
 }
 
 function toggleDriverStatus(online) {
+  if (online && !DrvState.insideCoverage) {
+    showToast(DrvState.outsideReason || 'Anda berada di luar radius wilayah operasi sistem.', 'error');
+    return;
+  }
   apiCall('toggleDriverOnline', { online: online, lat: AppState.driverProfile.latTerakhir, lng: AppState.driverProfile.lngTerakhir }).then(function(p) {
     AppState.driverProfile = p;
     showToast('Status driver sekarang: ' + p.statusOnline, 'success');
